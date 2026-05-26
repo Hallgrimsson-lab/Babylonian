@@ -483,3 +483,400 @@ normalize_displace_scale <- function(x) {
 
   stop("`displace` must be TRUE, FALSE, or a finite numeric scalar.", call. = FALSE)
 }
+
+
+# -- displacement_heatmap3d ------------------------------------------
+
+
+#' Animated displacement heatmap for multi-phase meshes
+#'
+#' Builds an animated morph-sequence mesh that colors each vertex by the
+#' displacement between matched \code{reference_meshes} and
+#' \code{target_meshes} across ordered phases.  Designed for visualizing
+#' per-phase deformation (e.g. cardiac cycle, growth series, loading steps).
+#'
+#' @param reference_meshes A list of \code{mesh3d} or \code{babylon_mesh}
+#'   objects (one per phase).  The geometry of these meshes is rendered.
+#' @param target_meshes A list of \code{mesh3d} or \code{babylon_mesh}
+#'   objects with matching topology (one per phase).  Displacement is
+#'   \code{target[i] - reference[i]}.
+#' @param name Optional name prefix for the scene objects.
+#' @param colorramp Color ramp.  Default blue-white-red for signed modes,
+#'   suitable for inward/outward visualization.
+#' @param limits Two-element numeric clamp range, or \code{NULL} to
+#'   auto-compute.  Signed modes default to symmetric \code{(-p95, +p95)};
+#'   unsigned defaults to \code{(0, p95)}.
+#' @param alpha Surface opacity (0 = invisible, 1 = opaque).
+#' @param wireframe Logical; render the surface as wireframe.
+#' @param displace Show displacement vectors: \code{TRUE} = scale 1,
+#'   numeric = custom scale, \code{FALSE} = off.  Use \code{alpha = 0}
+#'   with \code{displace = TRUE} to show only vectors.
+#' @param signed Controls how displacement is projected.
+#'   \describe{
+#'     \item{\code{FALSE}}{Unsigned magnitude (default).}
+#'     \item{\code{TRUE} or \code{"normal"}}{Signed projection onto
+#'       outward-facing surface normals.  Works for any closed mesh.}
+#'     \item{\code{"radial"}}{Signed projection perpendicular to the
+#'       PCA-estimated long axis.  Ideal for tube-like structures
+#'       (cardiac walls, vessels, bone shafts).}
+#'     \item{\code{"longitudinal"}}{Signed projection along the PCA
+#'       long axis.}
+#'     \item{\code{"circumferential"}}{Signed projection tangent to
+#'       the circular cross-section (perpendicular to both radial and
+#'       longitudinal).}
+#'   }
+#'
+#' @return A \code{babylon_mesh} (surface only) or a list of meshes
+#'   (surface + vectors when \code{displace} is used).
+#'
+#' @export
+displacement_heatmap3d <- function(
+  reference_meshes,
+  target_meshes,
+  name = NULL,
+  colorramp = c("#1d4ed8", "#f8fafc", "#b91c1c"),
+  limits = NULL,
+  alpha = 1,
+  wireframe = FALSE,
+  displace = FALSE,
+  signed = FALSE
+) {
+  # -- Resolve signed mode --
+  signed_modes <- c("normal", "radial", "longitudinal", "circumferential")
+  if (isTRUE(signed)) {
+    signed_mode <- "normal"
+  } else if (is.character(signed)) {
+    signed_mode <- tolower(signed)
+    if (!signed_mode %in% signed_modes) {
+      stop(sprintf(
+        "`signed` must be TRUE, FALSE, or one of: %s",
+        paste0('"', signed_modes, '"', collapse = ", ")
+      ), call. = FALSE)
+    }
+  } else {
+    signed_mode <- NULL
+  }
+  is_signed <- !is.null(signed_mode)
+
+  # -- Validate inputs --
+  n_phases <- length(reference_meshes)
+  if (length(target_meshes) != n_phases) {
+    stop("`reference_meshes` and `target_meshes` must have the same length.", call. = FALSE)
+  }
+  if (n_phases < 2L) {
+    stop("Need at least 2 phases for an animated heatmap.", call. = FALSE)
+  }
+
+  # -- Normalize meshes --
+  refs <- lapply(reference_meshes, normalize_meshdist_mesh, arg = "reference_meshes")
+  tgts <- lapply(target_meshes, normalize_meshdist_mesh, arg = "target_meshes")
+
+  n_verts_flat <- length(refs[[1]]$vertices)
+  n_pts <- n_verts_flat %/% 3L
+
+  # -- Per-phase displacement & signed projection --
+  displacements <- vector("list", n_phases)
+  all_magnitudes <- numeric(0)
+  signed_normals <- vector("list", n_phases)
+  all_signed <- numeric(0)
+
+  for (i in seq_len(n_phases)) {
+    ref_v <- as.numeric(refs[[i]]$vertices)
+    tgt_v <- as.numeric(tgts[[i]]$vertices)
+    disp <- tgt_v - ref_v
+    displacements[[i]] <- disp
+
+    mags <- sqrt(disp[seq(1, n_verts_flat, 3)]^2 +
+                 disp[seq(2, n_verts_flat, 3)]^2 +
+                 disp[seq(3, n_verts_flat, 3)]^2)
+    all_magnitudes <- c(all_magnitudes, mags)
+
+    if (is_signed) {
+      disp_mat <- matrix(disp, ncol = 3L, byrow = TRUE)
+      verts_mat <- matrix(ref_v, ncol = 3L, byrow = TRUE)
+
+      if (signed_mode == "normal") {
+        proj_dirs <- vertex_normals_from_mesh(refs[[i]])
+      } else {
+        proj_dirs <- compute_projection_dirs(verts_mat, signed_mode)
+      }
+
+      signed_proj <- rowSums(disp_mat * proj_dirs)
+      all_signed <- c(all_signed, signed_proj)
+
+      # Encode in normal channel as (s, 0, 0) per vertex
+      nrm <- numeric(n_verts_flat)
+      nrm[seq(1, n_verts_flat, 3)] <- signed_proj
+      signed_normals[[i]] <- nrm
+    }
+  }
+
+  # -- Auto-compute limits --
+  if (is.null(limits)) {
+    if (is_signed) {
+      diff_max <- max(stats::quantile(abs(all_signed), 0.95), 1e-6)
+      limits <- c(-diff_max, diff_max)
+    } else {
+      diff_max <- max(stats::quantile(all_magnitudes, 0.95), 1e-6)
+      limits <- c(0, diff_max)
+    }
+  }
+
+  # -- Build morph sequence --
+  phase_meshes <- lapply(seq_len(n_phases), function(i) {
+    m <- refs[[i]]
+    m$name <- paste0(name %||% "heatmap", "-phase-", i)
+    m
+  })
+
+  normals_data <- if (is_signed) signed_normals else displacements
+
+  seq_mesh <- morph_sequence3d(
+    phase_meshes,
+    name = name %||% "heatmap",
+    normals_per_phase = normals_data
+  )
+
+  # -- Apply shader material --
+  normalized_ramp <- normalize_heatmap_colorramp(colorramp)
+  seq_mesh$material <- shader_material3d(
+    name = "displacementHeatmap",
+    vertex = displacement_heatmap_vertex_shader(signed = is_signed),
+    fragment = displacement_heatmap_fragment_shader(),
+    attributes = c("position", "normal"),
+    uniforms = list(
+      diffMin = limits[1],
+      diffMax = limits[2],
+      alpha = alpha
+    ),
+    textures = list(
+      colorRamp = list(
+        type = "gradient",
+        colors = unname(normalized_ramp),
+        width = 256L,
+        height = 1L
+      )
+    ),
+    alpha = alpha,
+    backface_culling = FALSE
+  )
+
+  if (isTRUE(wireframe)) {
+    seq_mesh$wireframe <- TRUE
+  }
+
+  # Legend metadata
+  label <- if (is_signed) paste0("Displacement (", signed_mode, ")") else "Displacement"
+  seq_mesh$heatmap_legend <- list(
+    title = label,
+    colorramp = unname(normalized_ramp),
+    diff_min = limits[1],
+    diff_max = limits[2]
+  )
+
+  # -- Displacement vectors overlay --
+  displace_scale <- normalize_displace_scale(displace)
+
+  if (displace_scale > 0) {
+    # Degenerate-triangle indices (0-based)
+    seg_indices <- integer(n_pts * 3L)
+    for (vi in seq_len(n_pts)) {
+      idx0 <- (vi - 1L) * 2L
+      base <- (vi - 1L) * 3L
+      seg_indices[base + 1L] <- idx0
+      seg_indices[base + 2L] <- idx0 + 1L
+      seg_indices[base + 3L] <- idx0
+    }
+
+    seg_phase_meshes <- vector("list", n_phases)
+    vec_normals_per_phase <- vector("list", n_phases)
+
+    for (phase_i in seq_len(n_phases)) {
+      ref_v <- as.numeric(refs[[phase_i]]$vertices)
+      disp_v <- displacements[[phase_i]]
+      displaced <- ref_v + disp_v * displace_scale
+
+      # Per-vertex scalar
+      if (is_signed && length(signed_normals[[phase_i]])) {
+        phase_vals <- signed_normals[[phase_i]][seq(1, n_verts_flat, 3)]
+      } else {
+        phase_vals <- sqrt(disp_v[seq(1, n_verts_flat, 3)]^2 +
+                          disp_v[seq(2, n_verts_flat, 3)]^2 +
+                          disp_v[seq(3, n_verts_flat, 3)]^2)
+      }
+
+      # Interleave: start, end for each segment
+      seg_verts <- numeric(n_pts * 6L)
+      seg_nrms <- numeric(n_pts * 6L)
+      for (vi in seq_len(n_pts)) {
+        bi <- (vi - 1L) * 3L
+        si <- (vi - 1L) * 6L
+        seg_verts[si + 1L] <- ref_v[bi + 1L]
+        seg_verts[si + 2L] <- ref_v[bi + 2L]
+        seg_verts[si + 3L] <- ref_v[bi + 3L]
+        seg_verts[si + 4L] <- displaced[bi + 1L]
+        seg_verts[si + 5L] <- displaced[bi + 2L]
+        seg_verts[si + 6L] <- displaced[bi + 3L]
+        val <- phase_vals[vi]
+        seg_nrms[si + 1L] <- val
+        seg_nrms[si + 4L] <- val
+      }
+
+      seg_phase_meshes[[phase_i]] <- structure(
+        list(
+          type = "mesh3d",
+          name = paste0(name %||% "heatmap", "-vectors-", phase_i),
+          vertices = seg_verts,
+          indices = as.integer(seg_indices)
+        ),
+        class = c("babylon_mesh", "list")
+      )
+      vec_normals_per_phase[[phase_i]] <- seg_nrms
+    }
+
+    vec_seq <- morph_sequence3d(
+      seg_phase_meshes,
+      name = paste0(name %||% "heatmap", "-vectors"),
+      normals_per_phase = vec_normals_per_phase
+    )
+    vec_seq$wireframe <- TRUE
+
+    vec_shader <- shader_material3d(
+      name = "vectorHeatmap",
+      vertex = displacement_heatmap_vertex_shader(signed = is_signed),
+      fragment = displacement_heatmap_fragment_shader(),
+      attributes = c("position", "normal"),
+      uniforms = list(
+        diffMin = limits[1],
+        diffMax = limits[2],
+        alpha = 1
+      ),
+      textures = list(
+        colorRamp = list(
+          type = "gradient",
+          colors = unname(normalized_ramp),
+          width = 256L,
+          height = 1L
+        )
+      ),
+      alpha = 1,
+      backface_culling = FALSE
+    )
+    vec_shader$wireframe <- TRUE
+    vec_seq$material <- vec_shader
+
+    if (alpha <= 0) {
+      return(list(vec_seq))
+    }
+    return(list(seq_mesh, vec_seq))
+  }
+
+  seq_mesh
+}
+
+
+#' Compute per-vertex projection directions for cylindrical decomposition
+#'
+#' Uses PCA to find the mesh long axis, then computes per-vertex radial,
+#' longitudinal, or circumferential directions.
+#'
+#' @param verts_mat An \code{n x 3} matrix of vertex positions.
+#' @param mode One of \code{"radial"}, \code{"longitudinal"}, or
+#'   \code{"circumferential"}.
+#'
+#' @return An \code{n x 3} matrix of unit direction vectors.
+#'
+#' @keywords internal
+compute_projection_dirs <- function(verts_mat, mode) {
+  centroid <- colMeans(verts_mat)
+  centered <- sweep(verts_mat, 2L, centroid)
+  cov_mat <- crossprod(centered)
+  eig <- eigen(cov_mat, symmetric = TRUE)
+  # Largest eigenvalue first for eigen() (unlike numpy eigh which is ascending)
+  long_axis <- eig$vectors[, 1L]
+
+  if (mode == "longitudinal") {
+    return(matrix(rep(long_axis, each = nrow(verts_mat)),
+                  ncol = 3L, byrow = FALSE))
+  }
+
+  # Radial: perpendicular to long axis
+  proj_on_axis <- outer(as.numeric(centered %*% long_axis), long_axis)
+  radial <- centered - proj_on_axis
+  radial_norms <- sqrt(rowSums(radial^2))
+  radial_norms <- pmax(radial_norms, 1e-12)
+  radial_dirs <- radial / radial_norms
+
+  if (mode == "radial") {
+    return(radial_dirs)
+  }
+
+  if (mode == "circumferential") {
+    # cross(long_axis, radial_dir) per row
+    circ <- cbind(
+      long_axis[2] * radial_dirs[, 3] - long_axis[3] * radial_dirs[, 2],
+      long_axis[3] * radial_dirs[, 1] - long_axis[1] * radial_dirs[, 3],
+      long_axis[1] * radial_dirs[, 2] - long_axis[2] * radial_dirs[, 1]
+    )
+    circ_norms <- sqrt(rowSums(circ^2))
+    circ_norms <- pmax(circ_norms, 1e-12)
+    return(circ / circ_norms)
+  }
+
+  stop(sprintf("Unknown projection mode '%s'.", mode), call. = FALSE)
+}
+
+
+# -- Displacement heatmap shaders --
+
+displacement_heatmap_vertex_shader <- function(signed = FALSE) {
+  if (isTRUE(signed)) {
+    paste(
+      "precision highp float;",
+      "attribute vec3 position;",
+      "attribute vec3 normal;",
+      "uniform mat4 worldViewProjection;",
+      "uniform float diffMin;",
+      "uniform float diffMax;",
+      "varying float vRampT;",
+      "void main(void) {",
+      "  float signedVal = normal.x;",
+      "  float diffSpan = max(diffMax - diffMin, 0.000001);",
+      "  vRampT = clamp((signedVal - diffMin) / diffSpan, 0.0, 1.0);",
+      "  gl_Position = worldViewProjection * vec4(position, 1.0);",
+      "}",
+      sep = "\n"
+    )
+  } else {
+    paste(
+      "precision highp float;",
+      "attribute vec3 position;",
+      "attribute vec3 normal;",
+      "uniform mat4 worldViewProjection;",
+      "uniform float diffMin;",
+      "uniform float diffMax;",
+      "varying float vRampT;",
+      "void main(void) {",
+      "  float mag = length(normal);",
+      "  float diffSpan = max(diffMax - diffMin, 0.000001);",
+      "  vRampT = clamp((mag - diffMin) / diffSpan, 0.0, 1.0);",
+      "  gl_Position = worldViewProjection * vec4(position, 1.0);",
+      "}",
+      sep = "\n"
+    )
+  }
+}
+
+displacement_heatmap_fragment_shader <- function() {
+  paste(
+    "precision highp float;",
+    "uniform float alpha;",
+    "uniform sampler2D colorRamp;",
+    "varying float vRampT;",
+    "void main(void) {",
+    "  vec3 vColor = texture2D(colorRamp, vec2(vRampT, 0.5)).rgb;",
+    "  gl_FragColor = vec4(vColor, alpha);",
+    "}",
+    sep = "\n"
+  )
+}

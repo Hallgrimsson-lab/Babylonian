@@ -356,6 +356,11 @@ morph_target3d <- function(x, target, influence = 0, name = NULL, ...) {
 #'   positions. If `TRUE`, each mesh after the first contains vertex
 #'   displacements from the previous phase; they are accumulated internally
 #'   to produce absolute positions for BabylonJS.
+#' @param normals_per_phase Optional list of per-phase normal overrides,
+#'   one flat numeric vector per mesh (same length as `meshes`).  The first
+#'   entry is applied to the base mesh normal buffer; subsequent entries are
+#'   attached to morph targets.  Used by [displacement_heatmap3d()] to encode
+#'   displacement scalars in the normal channel for shader-based coloring.
 #' @param ... Additional arguments forwarded to [as_babylon_mesh()] for the
 #'   base mesh.
 #'
@@ -363,7 +368,7 @@ morph_target3d <- function(x, target, influence = 0, name = NULL, ...) {
 #'   and a `morph_sequence` metadata field.
 #'
 #' @export
-morph_sequence3d <- function(meshes, name = NULL, delta = FALSE, ...) {
+morph_sequence3d <- function(meshes, name = NULL, delta = FALSE, normals_per_phase = NULL, ...) {
   if (!is.list(meshes) || length(meshes) < 2L) {
     stop("`meshes` must be a list of at least two mesh objects.", call. = FALSE)
   }
@@ -396,13 +401,36 @@ morph_sequence3d <- function(meshes, name = NULL, delta = FALSE, ...) {
     }
   }
 
+  # Validate normals_per_phase
+  if (!is.null(normals_per_phase)) {
+    if (length(normals_per_phase) != length(meshes)) {
+      stop(sprintf(
+        "`normals_per_phase` must have %d entries (one per mesh), got %d.",
+        length(meshes), length(normals_per_phase)
+      ), call. = FALSE)
+    }
+    n_expected <- length(mesh$vertices)
+    for (idx in seq_along(normals_per_phase)) {
+      if (length(normals_per_phase[[idx]]) != n_expected) {
+        stop(sprintf(
+          "`normals_per_phase[[%d]]` has %d values, expected %d (3 per vertex).",
+          idx, length(normals_per_phase[[idx]]), n_expected
+        ), call. = FALSE)
+      }
+    }
+  }
+
   targets <- lapply(seq_along(phase_meshes), function(i) {
+    spec <- list(
+      name = paste0(base_name, "-phase-", i),
+      vertices = as.numeric(phase_meshes[[i]]$vertices),
+      influence = 0
+    )
+    if (!is.null(normals_per_phase)) {
+      spec$normals <- as.numeric(normals_per_phase[[i + 1L]])
+    }
     normalize_single_morph_target_spec(
-      list(
-        name = paste0(base_name, "-phase-", i),
-        vertices = as.numeric(phase_meshes[[i]]$vertices),
-        influence = 0
-      ),
+      spec,
       base_vertices = mesh$vertices,
       base_indices = mesh$indices
     )
@@ -414,6 +442,12 @@ morph_sequence3d <- function(meshes, name = NULL, delta = FALSE, ...) {
     base_indices = mesh$indices
   )
   mesh$morph_target <- c(existing_targets, targets)
+
+  # Apply base normals override (phase 1) directly on the mesh
+  if (!is.null(normals_per_phase)) {
+    mesh$normals <- as.numeric(normals_per_phase[[1L]])
+  }
+
   mesh$morph_sequence <- list(
     num_segments = length(meshes) - 1L,
     delta = isTRUE(delta)
@@ -1198,11 +1232,17 @@ normalize_single_morph_target_spec <- function(x, base_vertices, base_indices) {
     stop("`morph_target$vertices` must have the same length as the base mesh vertex array.", call. = FALSE)
   }
 
-  list(
+  result <- list(
     name = if (is.null(x$name)) NULL else as.character(x$name[[1]]),
     vertices = as.numeric(vertices),
     influence = normalize_morph_influence(x$influence %||% 0)
   )
+
+  if (!is.null(x$normals)) {
+    result$normals <- as.numeric(x$normals)
+  }
+
+  result
 }
 
 normalize_morph_influence <- function(x) {
