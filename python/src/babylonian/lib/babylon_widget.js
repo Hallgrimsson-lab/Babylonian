@@ -115,8 +115,8 @@ HTMLWidgets.widget({
 
     var legendLayer = document.createElement("div");
     legendLayer.style.position = "absolute";
-    legendLayer.style.left = "12px";
-    legendLayer.style.bottom = "12px";
+    legendLayer.style.right = "12px";
+    legendLayer.style.top = "12px";
     legendLayer.style.zIndex = "10";
     legendLayer.style.display = "none";
     legendLayer.style.minWidth = "220px";
