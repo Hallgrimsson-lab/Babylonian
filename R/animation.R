@@ -120,6 +120,74 @@ morph_path3d <- function(
   structure(values, class = c("babylon_morph_path", "numeric"))
 }
 
+#' Add interactive playback controls to a morph sequence animation
+#'
+#' Takes a widget or scene containing a mesh built with [morph_sequence3d()]
+#' and adds transport controls (play/pause button and timeline scrubber) to the
+#' rendered widget.
+#'
+#' @param x Optional Babylonian htmlwidget or `plot3d()`-compatible object. If
+#'   omitted, the current accumulated scene is used.
+#' @param mesh_target Optional mesh selector (name or integer index) identifying
+#'   which mesh carries the morph sequence. If `NULL`, the first mesh with a
+#'   `morph_sequence` field is used.
+#' @param fps Playback speed in segments per second. At `fps = 1`, each phase
+#'   transition takes one second.
+#' @param loop Whether the animation loops continuously.
+#' @param autoplay Whether playback starts automatically when the widget renders.
+#'
+#' @return A modified htmlwidget with animation transport controls enabled.
+#'
+#' @export
+animate3d <- function(
+  x = NULL,
+  mesh_target = NULL,
+  fps = 1,
+  loop = TRUE,
+  autoplay = FALSE
+) {
+  widget <- resolve_animation_widget(x)
+  objects <- widget$x$objects %||% widget$x
+
+  matches <- list()
+
+  for (i in seq_along(objects)) {
+    obj <- objects[[i]]
+    if (!is.null(obj$morph_sequence)) {
+      if (is.null(mesh_target) ||
+          (is.numeric(mesh_target) && i %in% mesh_target) ||
+          (is.character(mesh_target) && obj$name %in% mesh_target)) {
+        matches <- c(matches, list(list(
+          name = obj$name %||% (i - 1L),
+          num_segments = obj$morph_sequence$num_segments
+        )))
+      }
+    }
+  }
+
+  if (!length(matches)) {
+    stop("No morph sequence found. Use `morph_sequence3d()` first.", call. = FALSE)
+  }
+
+  num_segments <- matches[[1]]$num_segments
+  resolved_target <- if (length(matches) == 1L) matches[[1]]$name else NULL
+
+  if (is.null(widget$x$scene)) {
+    widget$x$scene <- list()
+  }
+
+  widget$x$scene$animation <- list(
+    type = "morph_sequence",
+    mesh_target = resolved_target,
+    num_segments = num_segments,
+    fps = as.numeric(fps[[1]]),
+    loop = isTRUE(loop),
+    autoplay = isTRUE(autoplay)
+  )
+
+  widget
+}
+
 #' Render a Babylonian animation to individual frames
 #'
 #' @param x Optional Babylonian htmlwidget or `plot3d()`-compatible object. If

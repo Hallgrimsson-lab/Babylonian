@@ -42,6 +42,32 @@
         },
         "scale_bar": {
           "$ref": "#/$defs/scale_bar"
+        },
+        "animation": {
+          "type": "object",
+          "properties": {
+            "type": {
+              "enum": ["morph_sequence"]
+            },
+            "mesh_target": {
+              "type": ["string", "integer", "null"]
+            },
+            "num_segments": {
+              "type": "integer",
+              "minimum": 1
+            },
+            "fps": {
+              "type": "number",
+              "exclusiveMinimum": 0
+            },
+            "loop": {
+              "type": "boolean"
+            },
+            "autoplay": {
+              "type": "boolean"
+            }
+          },
+          "required": ["type", "num_segments"]
         }
       },
       "additionalProperties": true

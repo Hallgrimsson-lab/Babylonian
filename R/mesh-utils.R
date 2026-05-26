@@ -343,6 +343,85 @@ morph_target3d <- function(x, target, influence = 0, name = NULL, ...) {
   structure(mesh, class = c("babylon_mesh", "list"))
 }
 
+#' Create a morph target sequence from an ordered list of meshes
+#'
+#' Given a list of meshes with matching topology (e.g. cardiac cycle phases),
+#' constructs a single mesh with chained morph targets suitable for sequential
+#' animation. Use [animate3d()] to add interactive playback controls.
+#'
+#' @param meshes A list of at least two `mesh3d` or `babylon_mesh` objects,
+#'   ordered by animation phase. The first mesh is the base/reference.
+#' @param name Optional base name for the generated morph targets.
+#' @param delta If `FALSE` (default), each mesh contains absolute vertex
+#'   positions. If `TRUE`, each mesh after the first contains vertex
+#'   displacements from the previous phase; they are accumulated internally
+#'   to produce absolute positions for BabylonJS.
+#' @param ... Additional arguments forwarded to [as_babylon_mesh()] for the
+#'   base mesh.
+#'
+#' @return A `babylon_mesh` with `length(meshes) - 1` morph targets attached
+#'   and a `morph_sequence` metadata field.
+#'
+#' @export
+morph_sequence3d <- function(meshes, name = NULL, delta = FALSE, ...) {
+  if (!is.list(meshes) || length(meshes) < 2L) {
+    stop("`meshes` must be a list of at least two mesh objects.", call. = FALSE)
+  }
+
+  base <- meshes[[1]]
+  if (inherits(base, "mesh3d")) {
+    mesh <- do.call(as_babylon_mesh, c(list(x = base), list(...)))
+  } else if (inherits(base, "babylon_mesh")) {
+    mesh <- modify_babylon_mesh(base, list(...))
+  } else if (is.list(base) && identical(base$type, "mesh3d")) {
+    mesh <- normalize_scene_object(base)
+  } else {
+    stop("Each element of `meshes` must be a `mesh3d` or `babylon_mesh` object.", call. = FALSE)
+  }
+
+  base_name <- name %||% mesh$name %||% "mesh"
+
+  phase_meshes <- lapply(seq_along(meshes)[-1], function(i) {
+    normalize_morph_target_mesh(meshes[[i]], arg = sprintf("meshes[[%d]]", i))
+  })
+  for (i in seq_along(phase_meshes)) {
+    validate_matching_mesh_topology(mesh, phase_meshes[[i]], "meshes[[1]]", sprintf("meshes[[%d]]", i + 1L))
+  }
+
+  if (isTRUE(delta)) {
+    accumulated <- as.numeric(mesh$vertices)
+    for (i in seq_along(phase_meshes)) {
+      accumulated <- accumulated + as.numeric(phase_meshes[[i]]$vertices)
+      phase_meshes[[i]]$vertices <- accumulated
+    }
+  }
+
+  targets <- lapply(seq_along(phase_meshes), function(i) {
+    normalize_single_morph_target_spec(
+      list(
+        name = paste0(base_name, "-phase-", i),
+        vertices = as.numeric(phase_meshes[[i]]$vertices),
+        influence = 0
+      ),
+      base_vertices = mesh$vertices,
+      base_indices = mesh$indices
+    )
+  })
+
+  existing_targets <- normalize_morph_target_spec(
+    mesh$morph_target %||% list(),
+    base_vertices = mesh$vertices,
+    base_indices = mesh$indices
+  )
+  mesh$morph_target <- c(existing_targets, targets)
+  mesh$morph_sequence <- list(
+    num_segments = length(meshes) - 1L,
+    delta = isTRUE(delta)
+  )
+
+  structure(mesh, class = c("babylon_mesh", "list"))
+}
+
 normalize_model3d_asset <- function(x) {
   if (!is.list(x) || !(identical(x$type, "asset3d") || identical(x$type, "mesh"))) {
     stop("`x` must be an imported asset created by `import_model3d()` or `import_mesh()`.", call. = FALSE)

@@ -88,6 +88,31 @@ HTMLWidgets.widget({
     uiLayer.style.fontSize = "12px";
     uiLayer.style.lineHeight = "1.4";
     el.appendChild(uiLayer);
+    var transportLayer = document.createElement("div");
+    transportLayer.style.position = "absolute";
+    transportLayer.style.bottom = "0";
+    transportLayer.style.left = "0";
+    transportLayer.style.right = "0";
+    transportLayer.style.zIndex = "10";
+    transportLayer.style.display = "none";
+    transportLayer.style.padding = "8px 12px";
+    transportLayer.style.background = "rgba(255,255,255,0.92)";
+    transportLayer.style.borderTop = "1px solid rgba(15,23,42,0.12)";
+    transportLayer.style.fontFamily = "Menlo, Monaco, Consolas, monospace";
+    transportLayer.style.fontSize = "12px";
+    el.appendChild(transportLayer);
+
+    var transportState = {
+      config: null,
+      playing: false,
+      progress: 0,
+      lastTimestamp: null,
+      targets: [],
+      playBtn: null,
+      slider: null,
+      label: null
+    };
+
     var legendLayer = document.createElement("div");
     legendLayer.style.position = "absolute";
     legendLayer.style.left = "12px";
@@ -581,6 +606,9 @@ HTMLWidgets.widget({
           scene
         );
         target.setPositions(spec.vertices);
+        if (spec.normals && Array.isArray(spec.normals) && spec.normals.length) {
+          target.setNormals(spec.normals);
+        }
         manager.addTarget(target);
       });
       mesh.morphTargetManager = manager;
@@ -619,6 +647,238 @@ HTMLWidgets.widget({
       }
     }
 
+    function applySequenceProgress(progress) {
+      if (!transportState.config || !transportState.targets.length) {
+        return;
+      }
+      var N = transportState.config.num_segments;
+      var p = Math.max(0, Math.min(1, progress));
+      var scaled = p * N;
+      var segment = Math.min(Math.floor(scaled), N - 1);
+      var local_t = scaled - segment;
+      if (p >= 1) {
+        segment = N - 1;
+        local_t = 1;
+      }
+
+      transportState.targets.forEach(function(tgt) {
+        // Always update morph target influences (keeps editor panel in sync)
+        for (var i = 0; i < N; i++) {
+          var influence;
+          if (segment === 0) {
+            influence = (i === 0) ? local_t : 0;
+          } else if (i === segment - 1) {
+            influence = 1 - local_t;
+          } else if (i === segment) {
+            influence = local_t;
+          } else {
+            influence = 0;
+          }
+          setMorphTargetInfluence(tgt.meshNode, tgt.primitive, i, influence);
+        }
+
+        // CPU-side vertex buffer update — required for ShaderMaterial which
+        // doesn't support BabylonJS's GPU morph target system, but also safe
+        // for all material types as a fallback.
+        if (tgt.phasePositions) {
+          var mesh = tgt.meshNode;
+          var nFloats = tgt.phasePositions[0].length;
+          // Determine the two phases to interpolate:
+          // segment 0: lerp(base, phase[0], local_t)  where phase[0] = target[0]
+          // segment s>0: lerp(phase[s-1], phase[s], local_t)
+          var phaseA, phaseB;
+          if (segment === 0) {
+            phaseA = tgt.phasePositions[0];   // base
+            phaseB = tgt.phasePositions[1];   // target[0]
+          } else {
+            phaseA = tgt.phasePositions[segment];     // target[s-1]
+            phaseB = tgt.phasePositions[segment + 1]; // target[s]
+          }
+
+          var out = tgt._interpBuffer || new Float32Array(nFloats);
+          tgt._interpBuffer = out;
+          var oneMinusT = 1 - local_t;
+          for (var k = 0; k < nFloats; k++) {
+            out[k] = oneMinusT * phaseA[k] + local_t * phaseB[k];
+          }
+          mesh.updateVerticesData(BABYLON.VertexBuffer.PositionKind, out);
+
+          // Normals (used by displacement heatmap shader for encoding displacement)
+          if (tgt.phaseNormals) {
+            var normA, normB;
+            if (segment === 0) {
+              normA = tgt.phaseNormals[0];
+              normB = tgt.phaseNormals[1];
+            } else {
+              normA = tgt.phaseNormals[segment];
+              normB = tgt.phaseNormals[segment + 1];
+            }
+            var nout = tgt._normInterpBuffer || new Float32Array(normA.length);
+            tgt._normInterpBuffer = nout;
+            for (var k2 = 0; k2 < normA.length; k2++) {
+              nout[k2] = oneMinusT * normA[k2] + local_t * normB[k2];
+            }
+            mesh.updateVerticesData(BABYLON.VertexBuffer.NormalKind, nout);
+          }
+        }
+      });
+      transportState.progress = p;
+    }
+
+    function initTransportPlayback(animConfig, objects, editableTargets) {
+      var meshTarget = animConfig.mesh_target;
+      var matched = [];
+
+      for (var i = 0; i < editableTargets.length; i++) {
+        var target = editableTargets[i];
+        if (target.primitiveType !== "mesh3d") continue;
+        if (!target.primitive || !target.primitive.morph_sequence) continue;
+        if (meshTarget === null || meshTarget === undefined) {
+          matched.push({meshNode: target.node, primitive: target.primitive});
+        } else if (typeof meshTarget === "string" && target.primitive.name === meshTarget) {
+          matched.push({meshNode: target.node, primitive: target.primitive});
+        } else if (typeof meshTarget === "number" && target.index === meshTarget) {
+          matched.push({meshNode: target.node, primitive: target.primitive});
+        } else if (Array.isArray(meshTarget)) {
+          for (var mi = 0; mi < meshTarget.length; mi++) {
+            var sel = meshTarget[mi];
+            if ((typeof sel === "string" && target.primitive.name === sel) ||
+                (typeof sel === "number" && target.index === sel)) {
+              matched.push({meshNode: target.node, primitive: target.primitive});
+              break;
+            }
+          }
+        }
+      }
+
+      console.log("[babylonian] initTransportPlayback: editableTargets.length =", editableTargets.length,
+        "matched =", matched.length, "mesh_target =", meshTarget);
+      matched.forEach(function(m, idx) {
+        var mgr = m.meshNode.morphTargetManager;
+        console.log("[babylonian]   target[" + idx + "] name=" + (m.meshNode.name || "?") +
+          " numTargets=" + (mgr ? mgr.numTargets : "NO_MGR") +
+          " morph_sequence=" + JSON.stringify(m.primitive.morph_sequence));
+      });
+
+      if (!matched.length) {
+        console.warn("[babylonian] No morph sequence meshes matched — transport bar will not appear.");
+        return;
+      }
+
+      // Cache per-phase vertex positions and normals for CPU-side interpolation.
+      // phasePositions[0] = base mesh positions, phasePositions[1..N] = morph target positions.
+      // This is required for ShaderMaterial (which doesn't support GPU morph targets)
+      // and provides a robust fallback for all material types.
+      matched.forEach(function(m) {
+        var mesh = m.meshNode;
+        var specs = normalizeMorphTargetSpecs(m.primitive);
+        var basePositions = mesh.getVerticesData(BABYLON.VertexBuffer.PositionKind);
+        if (basePositions && specs.length) {
+          var phases = [new Float32Array(basePositions)];
+          for (var ti = 0; ti < specs.length; ti++) {
+            if (specs[ti].vertices) {
+              phases.push(new Float32Array(specs[ti].vertices));
+            }
+          }
+          m.phasePositions = phases;
+
+          // Cache normals if available (used by displacement heatmap shader)
+          var baseNormals = mesh.getVerticesData(BABYLON.VertexBuffer.NormalKind);
+          if (baseNormals && specs[0] && specs[0].normals) {
+            var normPhases = [new Float32Array(baseNormals)];
+            for (var ni = 0; ni < specs.length; ni++) {
+              if (specs[ni].normals) {
+                normPhases.push(new Float32Array(specs[ni].normals));
+              }
+            }
+            if (normPhases.length === phases.length) {
+              m.phaseNormals = normPhases;
+            }
+          }
+        }
+      });
+
+      transportState.config = animConfig;
+      transportState.targets = matched;
+      transportState.progress = 0;
+      transportState.playing = false;
+      transportState.lastTimestamp = null;
+
+      transportLayer.innerHTML = "";
+      var row = document.createElement("div");
+      row.style.display = "flex";
+      row.style.alignItems = "center";
+      row.style.gap = "8px";
+
+      var playBtn = document.createElement("button");
+      playBtn.textContent = "▶";
+      playBtn.style.border = "1px solid rgba(15,23,42,0.2)";
+      playBtn.style.background = "rgba(255,255,255,0.8)";
+      playBtn.style.borderRadius = "4px";
+      playBtn.style.cursor = "pointer";
+      playBtn.style.fontSize = "14px";
+      playBtn.style.width = "28px";
+      playBtn.style.height = "28px";
+      playBtn.style.padding = "0";
+      playBtn.style.lineHeight = "28px";
+      playBtn.style.textAlign = "center";
+      playBtn.style.flexShrink = "0";
+
+      var slider = document.createElement("input");
+      slider.type = "range";
+      slider.min = "0";
+      slider.max = "1";
+      slider.step = "0.001";
+      slider.value = "0";
+      slider.style.flex = "1";
+      slider.style.margin = "0";
+
+      var label = document.createElement("span");
+      label.style.minWidth = "48px";
+      label.style.textAlign = "right";
+      label.style.color = "#334155";
+      label.style.flexShrink = "0";
+      label.textContent = "1 / " + (animConfig.num_segments + 1);
+
+      function updateLabel() {
+        var N = transportState.config.num_segments;
+        var phase = Math.min(Math.floor(transportState.progress * N) + 1, N + 1);
+        label.textContent = phase + " / " + (N + 1);
+      }
+
+      playBtn.addEventListener("click", function() {
+        transportState.playing = !transportState.playing;
+        playBtn.textContent = transportState.playing ? "❚❚" : "▶";
+        if (transportState.playing) {
+          transportState.lastTimestamp = null;
+        }
+      });
+
+      slider.addEventListener("input", function() {
+        var val = Number(slider.value);
+        applySequenceProgress(val);
+        updateLabel();
+        transportState.playing = false;
+        playBtn.textContent = "▶";
+        transportState.lastTimestamp = null;
+      });
+
+      row.appendChild(playBtn);
+      row.appendChild(slider);
+      row.appendChild(label);
+      transportLayer.appendChild(row);
+      transportLayer.style.display = "block";
+
+      transportState.playBtn = playBtn;
+      transportState.slider = slider;
+      transportState.label = label;
+
+      if (animConfig.autoplay) {
+        transportState.playing = true;
+        playBtn.textContent = "❚❚";
+      }
+    }
+
     function legacyMaterialSpec(primitive) {
       if (!primitive.color && primitive.alpha === undefined && primitive.specularity === undefined && primitive.wireframe === undefined && primitive.vertex_colors === undefined) {
         return null;
@@ -651,6 +911,10 @@ HTMLWidgets.widget({
 
       if (spec.wireframe !== undefined) {
         material.wireframe = !!spec.wireframe;
+      }
+
+      if (spec.disable_lighting) {
+        material.disableLighting = true;
       }
 
       if (spec.alpha !== undefined) {
@@ -4045,19 +4309,26 @@ HTMLWidgets.widget({
         state.ui.materialPbrFields.style.display = "none";
       }
 
+      var hasAnimatedSequence = meshTargets.some(function(target) {
+        return target.primitive && target.primitive.morph_sequence;
+      });
       var morphTargets = [];
-      meshTargets.forEach(function(target) {
-        normalizeMorphTargetSpecs(target.primitive).forEach(function(spec, index) {
-          morphTargets.push({
-            target: target,
-            spec: spec,
-            index: index
+      if (!hasAnimatedSequence) {
+        meshTargets.forEach(function(target) {
+          normalizeMorphTargetSpecs(target.primitive).forEach(function(spec, index) {
+            morphTargets.push({
+              target: target,
+              spec: spec,
+              index: index
+            });
           });
         });
-      });
-      state.ui.morphsSection.style.display = morphTargets.length ? "block" : "none";
+      }
+      state.ui.morphsSection.style.display = (morphTargets.length || hasAnimatedSequence) ? "block" : "none";
       state.ui.morphsPanel.innerHTML = "";
-      if (morphTargets.length) {
+      if (hasAnimatedSequence) {
+        state.ui.morphsPanel.textContent = "Controlled by animation transport.";
+      } else if (morphTargets.length) {
         morphTargets.forEach(function(item) {
           var wrapper = document.createElement("div");
           wrapper.style.marginBottom = "10px";
@@ -6043,6 +6314,39 @@ HTMLWidgets.widget({
       if (activeInteractionState && activeInteractionState.mode === "edit_scene3d") {
         updateLightHelpers(activeInteractionState);
       }
+      if (transportState.playing && transportState.config) {
+        var now = performance.now();
+        if (transportState.lastTimestamp !== null) {
+          var dt = (now - transportState.lastTimestamp) / 1000;
+          var N = transportState.config.num_segments;
+          var duration = N / transportState.config.fps;
+          var dp = dt / duration;
+          var nextProgress = transportState.progress + dp;
+          if (nextProgress >= 1) {
+            if (transportState.config.loop) {
+              nextProgress = nextProgress % 1;
+            } else {
+              nextProgress = 1;
+              transportState.playing = false;
+              if (transportState.playBtn) {
+                transportState.playBtn.textContent = "▶";
+              }
+            }
+          }
+          applySequenceProgress(nextProgress);
+          if (transportState.slider) {
+            transportState.slider.value = String(transportState.progress);
+          }
+          if (transportState.label) {
+            var phase = Math.min(Math.floor(transportState.progress * N) + 1, N + 1);
+            transportState.label.textContent = phase + " / " + (N + 1);
+          }
+        }
+        transportState.lastTimestamp = now;
+      } else {
+        transportState.lastTimestamp = null;
+      }
+
       // Explicitly render the GizmoManager's utility layer.  In some
       // contexts (e.g. anywidget) the automatic UtilityLayerRenderer
       // observer doesn't fire, so gizmos attach but aren't visible.
@@ -6175,7 +6479,11 @@ HTMLWidgets.widget({
             if (primitive.vertex_colors) {
               vertexData.colors = primitive.vertex_colors;
             }
-            BABYLON.VertexData.ComputeNormals(vertexData.positions, vertexData.indices, normals);
+            if (primitive.normals && Array.isArray(primitive.normals) && primitive.normals.length) {
+              normals = primitive.normals;
+            } else {
+              BABYLON.VertexData.ComputeNormals(vertexData.positions, vertexData.indices, normals);
+            }
             vertexData.normals = normals;
             // Morph targets require an updatable geometry buffer on Babylon meshes.
             vertexData.applyToMesh(babylonMesh, true);
@@ -6184,6 +6492,9 @@ HTMLWidgets.widget({
             applyMorphTarget(babylonMesh, primitive);
             applyTransform(babylonMesh, primitive);
             applyMaterial(babylonMesh, primitive);
+            if (primitive.visible === false) {
+              babylonMesh.isVisible = false;
+            }
             registerEditableTarget(editableTargets, primitive, i, babylonMesh, "mesh");
             if (!primaryMesh) {
               primaryMesh = babylonMesh;
@@ -6264,6 +6575,16 @@ HTMLWidgets.widget({
           applyViewOptions(currentSceneBounds, currentSceneOptions);
           renderAxes(currentSceneBounds, currentSceneOptions);
           schedulePoseStatePublish();
+        }
+
+        transportState.config = null;
+        transportState.playing = false;
+        transportState.targets = [];
+        transportLayer.style.display = "none";
+        transportLayer.innerHTML = "";
+        var animConfig = currentSceneOptions && currentSceneOptions.animation;
+        if (animConfig && animConfig.type === "morph_sequence") {
+          initTransportPlayback(animConfig, objects, editableTargets);
         }
 
       },

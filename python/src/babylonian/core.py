@@ -1209,6 +1209,72 @@ class Scene:
             self.interaction = scene.interaction
         return self
 
+    def add_morph_sequence(
+        self,
+        meshes: list[Any],
+        *,
+        target: Any = None,
+        name: str | None = None,
+        delta: bool = False,
+    ) -> "Scene":
+        """Build a morph sequence from *meshes* and add it to the scene."""
+        seq_mesh = morph_sequence3d(meshes, name=name, delta=delta)
+        if target is not None:
+            mesh, mesh_index, scene = _coerce_geometry_target(self, target=target)
+            seq_mesh["indices"] = mesh["indices"]
+            if scene is not None and mesh_index is not None:
+                scene.objects[mesh_index] = seq_mesh
+                self.objects = scene.objects
+                self.scene = scene.scene
+                self.interaction = scene.interaction
+        else:
+            self.objects.append(seq_mesh)
+        return self
+
+    def with_animation(
+        self,
+        *,
+        target: Any = None,
+        fps: float = 1,
+        loop: bool = True,
+        autoplay: bool = False,
+    ) -> "Scene":
+        """Attach interactive playback controls for a morph sequence.
+
+        When *target* is ``None``, all morph-sequence meshes in the scene are
+        driven by the same transport bar.  Pass a name, index, or list of
+        names/indices to select specific meshes.
+        """
+        matches: list[tuple[Any, int]] = []
+        for i, obj in enumerate(self.objects):
+            if not (isinstance(obj, dict) and obj.get("morph_sequence")):
+                continue
+            if target is None:
+                matches.append((obj.get("name", i), obj["morph_sequence"]["num_segments"]))
+            elif isinstance(target, (list, tuple)):
+                for sel in target:
+                    if (isinstance(sel, int) and sel == i) or (isinstance(sel, str) and obj.get("name") == sel):
+                        matches.append((obj.get("name", i), obj["morph_sequence"]["num_segments"]))
+                        break
+            elif (isinstance(target, int) and target == i) or (isinstance(target, str) and obj.get("name") == target):
+                matches.append((obj.get("name", i), obj["morph_sequence"]["num_segments"]))
+        if not matches:
+            raise ValueError("No morph sequence found. Use `morph_sequence3d()` or `add_morph_sequence()` first.")
+        num_segments = matches[0][1]
+        if len(matches) == 1:
+            resolved_target = matches[0][0]
+        else:
+            resolved_target = None  # null → JS drives all morph_sequence meshes
+        self.scene["animation"] = {
+            "type": "morph_sequence",
+            "mesh_target": resolved_target,
+            "num_segments": num_segments,
+            "fps": float(fps),
+            "loop": bool(loop),
+            "autoplay": bool(autoplay),
+        }
+        return self
+
     def set_mesh_material(
         self,
         material: Any,
@@ -1259,6 +1325,32 @@ class Scene:
 
     def with_background(self, color: str) -> "Scene":
         return self.with_view(bg=color)
+
+    def with_sync(
+        self,
+        group: Optional[str] = None,
+        *,
+        camera: bool = True,
+    ) -> "Scene":
+        """Link this scene's camera to other scenes in the same sync group.
+
+        Scenes that share the same *group* string will mirror each other's
+        camera position, so rotating one rotates all of them.  Pass
+        ``camera=False`` to disable camera sync while keeping the group
+        membership (useful if you later add other sync channels).
+
+        If *group* is ``None``, a random group name is generated — store it
+        and pass the same string to the other scene::
+
+            gid = "my-comparison"
+            scene_a.with_sync(gid).show(...)
+            scene_b.with_sync(gid).show(...)
+        """
+        if group is None:
+            import random
+            group = f"sync-{random.randint(1, 10**9)}"
+        self.scene["sync"] = {"group": group, "camera": camera}
+        return self
 
     def with_camera(
         self,
@@ -1502,7 +1594,68 @@ def _widget_html(scene: Scene, width: int, height: int, element_id: str) -> str:
     }}
     return fallback;
   }}
+  function makeGradientTexture(colors, w, h) {{
+    var canvas = document.createElement("canvas");
+    canvas.width = w || 256; canvas.height = h || 1;
+    var ctx = canvas.getContext("2d");
+    var grad = ctx.createLinearGradient(0, 0, canvas.width, 0);
+    for (var ci = 0; ci < colors.length; ci++) {{
+      grad.addColorStop(ci / Math.max(colors.length - 1, 1), colors[ci]);
+    }}
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, canvas.width, canvas.height);
+    var tex = new BABYLON.DynamicTexture("gradTex", {{ width: canvas.width, height: canvas.height }}, scene, false);
+    var tctx = tex.getContext();
+    tctx.drawImage(canvas, 0, 0);
+    tex.update(false);
+    return tex;
+  }}
   function applyPrimitiveMaterial(mesh, primitive) {{
+    var spec = primitive.material;
+    if (spec && spec.type === "shader") {{
+      var shaderName = spec.name || (mesh.name + "-shader");
+      var uniformNames = ["worldViewProjection"];
+      var samplerNames = [];
+      if (spec.uniforms) uniformNames = uniformNames.concat(Object.keys(spec.uniforms));
+      if (spec.textures) samplerNames = Object.keys(spec.textures);
+      uniformNames = Array.from(new Set(uniformNames));
+      BABYLON.Effect.ShadersStore[shaderName + "VertexShader"] = spec.vertex;
+      BABYLON.Effect.ShadersStore[shaderName + "FragmentShader"] = spec.fragment;
+      var shaderMat = new BABYLON.ShaderMaterial(
+        shaderName, scene,
+        {{ vertex: shaderName, fragment: shaderName }},
+        {{ attributes: spec.attributes || ["position", "normal"], uniforms: uniformNames, samplers: samplerNames }}
+      );
+      if (spec.uniforms) {{
+        Object.keys(spec.uniforms).forEach(function(k) {{
+          var v = spec.uniforms[k];
+          if (typeof v === "number") shaderMat.setFloat(k, v);
+          else if (Array.isArray(v) && v.length === 3) shaderMat.setVector3(k, new BABYLON.Vector3(v[0], v[1], v[2]));
+          else if (Array.isArray(v) && v.length === 4) shaderMat.setVector4(k, new BABYLON.Vector4(v[0], v[1], v[2], v[3]));
+        }});
+      }}
+      if (spec.textures) {{
+        Object.keys(spec.textures).forEach(function(k) {{
+          var tSpec = spec.textures[k];
+          if (tSpec && tSpec.type === "gradient" && tSpec.colors) {{
+            var tex = makeGradientTexture(tSpec.colors, tSpec.width || 256, tSpec.height || 1);
+            shaderMat.setTexture(k, tex);
+          }}
+        }});
+      }}
+      shaderMat.backFaceCulling = spec.backface_culling !== undefined ? !!spec.backface_culling : false;
+      if (spec.alpha !== undefined) {{
+        shaderMat.alpha = Number(spec.alpha);
+        if (shaderMat.alpha < 1) {{
+          shaderMat.needDepthPrePass = true;
+          shaderMat.needAlphaBlending = function() {{ return true; }};
+          shaderMat.alphaMode = BABYLON.Engine.ALPHA_COMBINE;
+        }}
+      }}
+      mesh.material = shaderMat;
+      if (primitive.wireframe) shaderMat.wireframe = true;
+      return;
+    }}
     var material = new BABYLON.StandardMaterial(mesh.name + "-material", scene);
     material.backFaceCulling = true;
     material.diffuseColor = color3(primitive.color, new BABYLON.Color3(0.85, 0.85, 0.85));
@@ -1755,16 +1908,68 @@ def _widget_html(scene: Scene, width: int, height: int, element_id: str) -> str:
       assetPromises.push(loadAsset(object));
       return;
     }}
+    if (object.type === "segments3d") {{
+      var pts = object.points || [];
+      var segAlpha = object.alpha === undefined ? 1 : Number(object.alpha);
+      var segColor = object.color || "#888888";
+      var c3 = BABYLON.Color3.FromHexString(typeof segColor === "string" ? segColor : (Array.isArray(segColor) ? segColor[0] : "#888888"));
+      var segLines = [];
+      for (var si = 0; si < pts.length; si += 2) {{
+        segLines.push([
+          new BABYLON.Vector3(pts[si][0], pts[si][1], pts[si][2]),
+          new BABYLON.Vector3(pts[si+1][0], pts[si+1][1], pts[si+1][2])
+        ]);
+      }}
+      if (segLines.length) {{
+        var segMesh = BABYLON.MeshBuilder.CreateLineSystem(
+          object.name || ("seg" + index),
+          {{ lines: segLines, updatable: false }},
+          scene
+        );
+        segMesh.color = c3;
+        segMesh.alpha = segAlpha;
+        segMesh.isPickable = false;
+      }}
+      return;
+    }}
     if (object.type !== "mesh3d") return;
     var mesh = new BABYLON.Mesh(object.name || ("mesh" + index), scene);
     var vertexData = new BABYLON.VertexData();
     var normals = [];
     vertexData.positions = object.vertices;
     vertexData.indices = object.indices;
-    BABYLON.VertexData.ComputeNormals(vertexData.positions, vertexData.indices, normals);
+    if (object.normals && Array.isArray(object.normals) && object.normals.length) {{
+      normals = object.normals;
+    }} else {{
+      BABYLON.VertexData.ComputeNormals(vertexData.positions, vertexData.indices, normals);
+    }}
     vertexData.normals = normals;
-    vertexData.applyToMesh(mesh);
+    vertexData.applyToMesh(mesh, true);
     applyPrimitiveMaterial(mesh, object);
+    var morphSpecs = object.morph_target || object.morphTarget;
+    if (morphSpecs) {{
+      if (!Array.isArray(morphSpecs)) morphSpecs = [morphSpecs];
+      var mgr = new BABYLON.MorphTargetManager();
+      morphSpecs.forEach(function(spec, mi) {{
+        if (!spec || !spec.vertices || !spec.vertices.length) return;
+        var mt = new BABYLON.MorphTarget(spec.name || (mesh.name + "-morph-" + mi), spec.influence || 0, scene);
+        mt.setPositions(spec.vertices);
+        if (spec.normals && Array.isArray(spec.normals) && spec.normals.length) mt.setNormals(spec.normals);
+        mgr.addTarget(mt);
+      }});
+      mesh.morphTargetManager = mgr;
+    }}
+    var vtxAttrs = object.vertex_attributes || object.vertexAttributes;
+    if (vtxAttrs) {{
+      Object.keys(vtxAttrs).forEach(function(attrName) {{
+        var attr = vtxAttrs[attrName] || {{}};
+        var attrData = attr.data || attr.values || attr;
+        var attrSize = attr.size === undefined ? 3 : Number(attr.size);
+        if (Array.isArray(attrData) && attrData.length && isFinite(attrSize) && attrSize >= 1) {{
+          mesh.setVerticesBuffer(new BABYLON.VertexBuffer(engine, attrData, attrName, false, false, attrSize));
+        }}
+      }});
+    }}
     mesh.computeWorldMatrix(true);
     var box = mesh.getBoundingInfo().boundingBox;
     min = BABYLON.Vector3.Minimize(min, box.minimumWorld);
@@ -1800,7 +2005,132 @@ def _widget_html(scene: Scene, width: int, height: int, element_id: str) -> str:
     renderScaleBar();
   }});
   engine.resize();
-  engine.runRenderLoop(function() {{ scene.render(); }});
+  var _transportState = {{ playing: false, progress: 0, lastTimestamp: null, config: null, targets: [], slider: null, playBtn: null, label: null }};
+  function _applySeqProgress(p) {{
+    if (!_transportState.config || !_transportState.targets.length) return;
+    var N = _transportState.config.num_segments;
+    p = Math.max(0, Math.min(1, p));
+    var scaled = p * N;
+    var seg = Math.min(Math.floor(scaled), N - 1);
+    var lt = scaled - seg;
+    if (p >= 1) {{ seg = N - 1; lt = 1; }}
+    _transportState.targets.forEach(function(tgt) {{
+      var mgr = tgt.mesh.morphTargetManager;
+      if (mgr) {{
+        for (var i = 0; i < N; i++) {{
+          var inf = 0;
+          if (seg === 0) {{ inf = (i === 0) ? lt : 0; }}
+          else if (i === seg - 1) {{ inf = 1 - lt; }}
+          else if (i === seg) {{ inf = lt; }}
+          var mt = mgr.getTarget(i);
+          if (mt) mt.influence = inf;
+        }}
+      }}
+      // CPU-side vertex buffer update (required for ShaderMaterial)
+      if (tgt.phasePositions) {{
+        var phaseA, phaseB;
+        if (seg === 0) {{ phaseA = tgt.phasePositions[0]; phaseB = tgt.phasePositions[1]; }}
+        else {{ phaseA = tgt.phasePositions[seg]; phaseB = tgt.phasePositions[seg + 1]; }}
+        var nF = phaseA.length;
+        var out = tgt._buf || new Float32Array(nF);
+        tgt._buf = out;
+        var omt = 1 - lt;
+        for (var k = 0; k < nF; k++) out[k] = omt * phaseA[k] + lt * phaseB[k];
+        tgt.mesh.setVerticesData(BABYLON.VertexBuffer.PositionKind, out, true);
+        if (tgt.phaseNormals) {{
+          var nA, nB;
+          if (seg === 0) {{ nA = tgt.phaseNormals[0]; nB = tgt.phaseNormals[1]; }}
+          else {{ nA = tgt.phaseNormals[seg]; nB = tgt.phaseNormals[seg + 1]; }}
+          var nout = tgt._nbuf || new Float32Array(nA.length);
+          tgt._nbuf = nout;
+          for (var k2 = 0; k2 < nA.length; k2++) nout[k2] = omt * nA[k2] + lt * nB[k2];
+          tgt.mesh.setVerticesData(BABYLON.VertexBuffer.NormalKind, nout, true);
+        }}
+      }}
+    }});
+    _transportState.progress = p;
+  }}
+  var animCfg = payload.scene && payload.scene.animation;
+  if (animCfg && animCfg.type === "morph_sequence") {{
+    var animTargets = [];
+    scene.meshes.forEach(function(m) {{
+      if (m.morphTargetManager && m.morphTargetManager.numTargets >= animCfg.num_segments) {{
+        if (animCfg.mesh_target === null || animCfg.mesh_target === undefined || m.name === animCfg.mesh_target) {{
+          var tgtObj = {{ mesh: m }};
+          // Cache per-phase vertex data for CPU interpolation
+          var bp = m.getVerticesData(BABYLON.VertexBuffer.PositionKind);
+          if (bp) {{
+            var phases = [new Float32Array(bp)];
+            var bn = m.getVerticesData(BABYLON.VertexBuffer.NormalKind);
+            var normPhases = bn ? [new Float32Array(bn)] : null;
+            var mgr2 = m.morphTargetManager;
+            for (var ti2 = 0; ti2 < mgr2.numTargets; ti2++) {{
+              var mt2 = mgr2.getTarget(ti2);
+              phases.push(new Float32Array(mt2.getPositions()));
+              if (normPhases && mt2.hasNormals) normPhases.push(new Float32Array(mt2.getNormals()));
+            }}
+            tgtObj.phasePositions = phases;
+            if (normPhases && normPhases.length === phases.length) tgtObj.phaseNormals = normPhases;
+          }}
+          animTargets.push(tgtObj);
+        }}
+      }}
+    }});
+    if (animTargets.length) {{
+      _transportState.config = animCfg;
+      _transportState.targets = animTargets;
+      var bar = document.createElement("div");
+      bar.style.cssText = "position:absolute;bottom:0;left:0;right:0;z-index:10;padding:8px 12px;background:rgba(255,255,255,0.92);border-top:1px solid rgba(15,23,42,0.12);font-family:Menlo,Monaco,Consolas,monospace;font-size:12px;display:flex;align-items:center;gap:8px;";
+      var pb = document.createElement("button");
+      pb.textContent = animCfg.autoplay ? "❚❚" : "▶";
+      pb.style.cssText = "border:1px solid rgba(15,23,42,0.2);background:rgba(255,255,255,0.8);border-radius:4px;cursor:pointer;font-size:14px;width:28px;height:28px;padding:0;line-height:28px;text-align:center;flex-shrink:0;";
+      var sl = document.createElement("input");
+      sl.type = "range"; sl.min = "0"; sl.max = "1"; sl.step = "0.001"; sl.value = "0"; sl.style.cssText = "flex:1;margin:0;";
+      var lb = document.createElement("span");
+      lb.style.cssText = "min-width:48px;text-align:right;color:#334155;flex-shrink:0;";
+      lb.textContent = "1 / " + (animCfg.num_segments + 1);
+      pb.addEventListener("click", function() {{
+        _transportState.playing = !_transportState.playing;
+        pb.textContent = _transportState.playing ? "❚❚" : "▶";
+        if (_transportState.playing) _transportState.lastTimestamp = null;
+      }});
+      sl.addEventListener("input", function() {{
+        _applySeqProgress(Number(sl.value));
+        var phase = Math.min(Math.floor(_transportState.progress * animCfg.num_segments) + 1, animCfg.num_segments + 1);
+        lb.textContent = phase + " / " + (animCfg.num_segments + 1);
+        _transportState.playing = false; pb.textContent = "▶"; _transportState.lastTimestamp = null;
+      }});
+      bar.appendChild(pb); bar.appendChild(sl); bar.appendChild(lb);
+      canvas.parentElement.appendChild(bar);
+      _transportState.slider = sl; _transportState.playBtn = pb; _transportState.label = lb;
+      if (animCfg.autoplay) _transportState.playing = true;
+    }}
+  }}
+  engine.runRenderLoop(function() {{
+    if (_transportState.playing && _transportState.config) {{
+      var now = performance.now();
+      if (_transportState.lastTimestamp !== null) {{
+        var dt = (now - _transportState.lastTimestamp) / 1000;
+        var N = _transportState.config.num_segments;
+        var dur = N / _transportState.config.fps;
+        var np2 = _transportState.progress + dt / dur;
+        if (np2 >= 1) {{
+          if (_transportState.config.loop) np2 = np2 % 1;
+          else {{ np2 = 1; _transportState.playing = false; if (_transportState.playBtn) _transportState.playBtn.textContent = "▶"; }}
+        }}
+        _applySeqProgress(np2);
+        if (_transportState.slider) _transportState.slider.value = String(_transportState.progress);
+        if (_transportState.label) {{
+          var ph = Math.min(Math.floor(_transportState.progress * N) + 1, N + 1);
+          _transportState.label.textContent = ph + " / " + (N + 1);
+        }}
+      }}
+      _transportState.lastTimestamp = now;
+    }} else {{
+      _transportState.lastTimestamp = null;
+    }}
+    scene.render();
+  }});
   window.addEventListener("resize", function() {{ engine.resize(); renderScaleBar(); }});
   scheduleHostStatePublish();
   }} // end initScene
@@ -1860,7 +2190,7 @@ class BabylonHTMLWidget:
 
 if anywidget is not None and traitlets is not None:  # pragma: no branch
     class BabylonWidget(anywidget.AnyWidget):
-        _esm = Path(__file__).with_name("widget.js")
+        _esm = _WIDGET_JS
 
         scene_payload = traitlets.Dict().tag(sync=True)
         width = traitlets.Int(900).tag(sync=True)
@@ -2648,6 +2978,848 @@ def morph_target3d(
     existing.append(spec)
     mesh["morph_target"] = existing
     return mesh
+
+
+def morph_sequence3d(
+    meshes: list[Any],
+    *,
+    name: str | None = None,
+    delta: bool = False,
+    normals_per_phase: list[list[float]] | None = None,
+    **mesh_kwargs: Any,
+) -> dict[str, Any]:
+    """Create a morph target sequence from an ordered list of meshes.
+
+    The first mesh is the base/reference. Each subsequent mesh becomes a morph
+    target for sequential animation. Use :meth:`Scene.with_animation` to add
+    interactive playback controls.
+
+    Parameters
+    ----------
+    normals_per_phase : list of flat float lists, optional
+        Per-phase normal overrides.  When supplied, the list must contain one
+        flat float array per mesh (same length as *meshes*).  The first entry
+        is applied to the base mesh's normal buffer; subsequent entries are
+        attached to each morph target via ``setNormals()``.  This is used by
+        the animated-heatmap workflow to encode displacement vectors in the
+        normal channel so that a shader can compute live per-vertex error
+        colors while the geometry morphs.
+    """
+    if not isinstance(meshes, (list, tuple)) or len(meshes) < 2:
+        raise ValueError("`meshes` must be a list of at least two mesh objects.")
+
+    base = meshes[0]
+    if isinstance(base, dict) and base.get("type") == "mesh3d":
+        mesh = deepcopy(base)
+        if mesh_kwargs:
+            if "color" in mesh_kwargs and mesh_kwargs["color"] is not None:
+                mesh["color"] = _normalize_color(mesh_kwargs["color"])
+            if "alpha" in mesh_kwargs and mesh_kwargs["alpha"] is not None:
+                mesh["alpha"] = float(mesh_kwargs["alpha"])
+            if "specularity" in mesh_kwargs and mesh_kwargs["specularity"] is not None:
+                mesh["specularity"] = _normalize_color(mesh_kwargs["specularity"])
+            if "material" in mesh_kwargs and mesh_kwargs["material"] is not None:
+                mesh["material"] = _normalize_material(mesh_kwargs["material"])
+    else:
+        mesh = as_babylon_mesh(base, **mesh_kwargs)
+
+    base_name = name or mesh.get("name", "mesh")
+    base_verts = mesh["vertices"]
+    base_indices = mesh["indices"]
+
+    phase_verts: list[list[float]] = []
+    for i, phase in enumerate(meshes[1:], start=2):
+        pm = phase if (isinstance(phase, dict) and phase.get("type") == "mesh3d") else as_babylon_mesh(phase)
+        if pm.get("indices") != base_indices:
+            raise ValueError(f"`meshes[0]` and `meshes[{i - 1}]` must use identical triangle topology.")
+        if len(pm.get("vertices", [])) != len(base_verts):
+            raise ValueError(f"`meshes[0]` and `meshes[{i - 1}]` must contain the same number of vertices.")
+        phase_verts.append([float(v) for v in pm["vertices"]])
+
+    if delta:
+        accumulated = [float(v) for v in base_verts]
+        for i in range(len(phase_verts)):
+            accumulated = [a + d for a, d in zip(accumulated, phase_verts[i])]
+            phase_verts[i] = list(accumulated)
+
+    # Validate normals_per_phase if provided
+    if normals_per_phase is not None:
+        if len(normals_per_phase) != len(meshes):
+            raise ValueError(
+                f"`normals_per_phase` must have {len(meshes)} entries "
+                f"(one per mesh), got {len(normals_per_phase)}."
+            )
+        n_expected = len(base_verts)
+        for idx, nrm in enumerate(normals_per_phase):
+            if len(nrm) != n_expected:
+                raise ValueError(
+                    f"`normals_per_phase[{idx}]` has {len(nrm)} values, "
+                    f"expected {n_expected} (3 per vertex)."
+                )
+
+    existing = deepcopy(mesh.get("morph_target") or [])
+    if isinstance(existing, dict):
+        existing = [existing]
+
+    for i, verts in enumerate(phase_verts):
+        spec: dict[str, Any] = {
+            "name": f"{base_name}-phase-{i + 1}",
+            "vertices": verts,
+            "influence": 0,
+        }
+        if normals_per_phase is not None:
+            spec["normals"] = [float(v) for v in normals_per_phase[i + 1]]
+        existing.append(spec)
+
+    mesh["morph_target"] = existing
+
+    # Apply base normals override (phase 0) directly on the mesh
+    if normals_per_phase is not None:
+        mesh["normals"] = [float(v) for v in normals_per_phase[0]]
+    mesh["morph_sequence"] = {
+        "num_segments": len(meshes) - 1,
+        "delta": bool(delta),
+    }
+    return mesh
+
+
+def _displacement_heatmap_vertex_shader(signed: bool = False) -> str:
+    if signed:
+        # Signed mode: normal.x carries the signed projection onto surface
+        # normal.  Negative = inward, positive = outward.
+        return "\n".join([
+            "precision highp float;",
+            "attribute vec3 position;",
+            "attribute vec3 normal;",
+            "uniform mat4 worldViewProjection;",
+            "uniform float diffMin;",
+            "uniform float diffMax;",
+            "varying float vRampT;",
+            "void main(void) {",
+            "  float signedVal = normal.x;",
+            "  float diffSpan = max(diffMax - diffMin, 0.000001);",
+            "  vRampT = clamp((signedVal - diffMin) / diffSpan, 0.0, 1.0);",
+            "  gl_Position = worldViewProjection * vec4(position, 1.0);",
+            "}",
+        ])
+    return "\n".join([
+        "precision highp float;",
+        "attribute vec3 position;",
+        "attribute vec3 normal;",
+        "uniform mat4 worldViewProjection;",
+        "uniform float diffMin;",
+        "uniform float diffMax;",
+        "varying float vRampT;",
+        "void main(void) {",
+        "  float mag = length(normal);",
+        "  float diffSpan = max(diffMax - diffMin, 0.000001);",
+        "  vRampT = clamp((mag - diffMin) / diffSpan, 0.0, 1.0);",
+        "  gl_Position = worldViewProjection * vec4(position, 1.0);",
+        "}",
+    ])
+
+
+def _displacement_heatmap_fragment_shader() -> str:
+    return "\n".join([
+        "precision highp float;",
+        "uniform float alpha;",
+        "uniform sampler2D colorRamp;",
+        "varying float vRampT;",
+        "void main(void) {",
+        "  vec3 vColor = texture2D(colorRamp, vec2(vRampT, 0.5)).rgb;",
+        "  gl_FragColor = vec4(vColor, alpha);",
+        "}",
+    ])
+
+
+def _compute_vertex_normals(
+    vertices_flat: list[float],
+    faces: list[list[int]],
+    outward: bool = True,
+) -> "np.ndarray":
+    """Compute area-weighted vertex normals from a triangle mesh.
+
+    Parameters
+    ----------
+    vertices_flat : list of float
+        Flat ``[x0, y0, z0, x1, y1, z1, ...]`` vertex array.
+    faces : list of [int, int, int]
+        Triangle face indices.
+    outward : bool
+        When ``True`` (default), orient normals to point away from the mesh
+        centroid.  This corrects for reversed winding order.
+
+    Returns
+    -------
+    np.ndarray
+        Per-vertex unit normals, shape ``(n_verts, 3)``.
+    """
+    import numpy as np
+
+    verts = np.array(vertices_flat, dtype=np.float64).reshape(-1, 3)
+    n_verts = len(verts)
+    normals = np.zeros((n_verts, 3), dtype=np.float64)
+
+    for f in faces:
+        v0, v1, v2 = verts[f[0]], verts[f[1]], verts[f[2]]
+        edge1 = v1 - v0
+        edge2 = v2 - v0
+        face_normal = np.cross(edge1, edge2)  # area-weighted (not normalized)
+        normals[f[0]] += face_normal
+        normals[f[1]] += face_normal
+        normals[f[2]] += face_normal
+
+    # Normalize
+    lengths = np.linalg.norm(normals, axis=1, keepdims=True)
+    lengths = np.maximum(lengths, 1e-12)
+    normals /= lengths
+
+    # Orient outward: if majority of normals point toward the centroid, flip
+    if outward:
+        centroid = verts.mean(axis=0)
+        outward_dirs = verts - centroid  # vectors from centroid to each vertex
+        dots = np.sum(normals * outward_dirs, axis=1)
+        if np.sum(dots < 0) > np.sum(dots > 0):
+            normals = -normals
+
+    return normals
+
+
+def _map_values_to_colors(
+    values: "np.ndarray",
+    limits: tuple[float, float],
+    colors: list[str],
+) -> list[str]:
+    """Map an array of scalar values to hex colors via a linear ramp.
+
+    ``colors`` is a list of hex color stops (e.g. 3 for blue-white-red).
+    Values are clamped to *limits* and linearly interpolated between stops.
+    """
+    import numpy as np
+
+    lo, hi = float(limits[0]), float(limits[1])
+    span = hi - lo
+    if span < 1e-12:
+        span = 1.0
+
+    # Parse hex colors to RGB floats
+    def _hex_to_rgb(h: str) -> tuple[float, float, float]:
+        h = h.lstrip("#")
+        if len(h) == 3:
+            h = h[0] * 2 + h[1] * 2 + h[2] * 2
+        return (int(h[0:2], 16) / 255.0, int(h[2:4], 16) / 255.0, int(h[4:6], 16) / 255.0)
+
+    stops = [_hex_to_rgb(c) for c in colors]
+    n_stops = len(stops)
+
+    result: list[str] = []
+    for v in values:
+        t = float(np.clip((v - lo) / span, 0.0, 1.0))
+        # Map t to position across stops
+        pos = t * (n_stops - 1)
+        idx = int(pos)
+        frac = pos - idx
+        if idx >= n_stops - 1:
+            idx = n_stops - 2
+            frac = 1.0
+        r = stops[idx][0] * (1 - frac) + stops[idx + 1][0] * frac
+        g = stops[idx][1] * (1 - frac) + stops[idx + 1][1] * frac
+        b = stops[idx][2] * (1 - frac) + stops[idx + 1][2] * frac
+        result.append(f"#{int(r*255):02x}{int(g*255):02x}{int(b*255):02x}")
+    return result
+
+
+def mesh_dist3d(
+    reference: Any,
+    target: Any = None,
+    *,
+    distvec: Any = None,
+    colorramp: Sequence[str] = ("#1d4ed8", "#f8fafc", "#b91c1c"),
+    limits: tuple[float, float] | None = None,
+    alpha: float = 1.0,
+    displace: bool | float = False,
+    wireframe: bool = False,
+    name: str | None = None,
+) -> dict[str, Any] | list[dict[str, Any]]:
+    """Visualize per-vertex mesh differences as a heatmap.
+
+    Port of the R ``meshDist()`` function.  Compares two matching-topology
+    meshes vertex-by-vertex, colors the reference mesh by signed displacement
+    along the reference vertex normals using a Babylon shader.
+
+    Parameters
+    ----------
+    reference :
+        A ``mesh3d`` / ``babylon_mesh`` dict used as the base mesh.
+    target : optional
+        A ``mesh3d`` / ``babylon_mesh`` dict with matching topology.
+        Omit when *distvec* is used instead.
+    distvec : array-like, optional
+        Signed per-vertex distance values.  When supplied, the function uses
+        the reference mesh normals to map these values onto the heatmap.
+        Supply either *target* or *distvec*, not both.
+    colorramp : sequence of color strings
+        Gradient used for the heatmap (low → mid → high).
+    limits : (min, max) tuple, optional
+        Clamp range for the color scale.  When ``None``, the range is
+        symmetric around zero based on the data.
+    alpha : float
+        Opacity of the heatmap surface.
+    displace : bool or float
+        Overlay per-vertex displacement vectors. ``True`` uses scale 1.0.
+    wireframe : bool
+        Render the heatmap surface as wireframe.
+    name : str, optional
+        Mesh name.
+    """
+    import numpy as np
+
+    # Normalize reference
+    def _to_mesh(m: Any) -> dict[str, Any]:
+        if isinstance(m, dict) and m.get("type") == "mesh3d":
+            return m
+        return as_babylon_mesh(m)
+
+    ref = _to_mesh(reference)
+    ref_v = np.array(ref["vertices"], dtype=np.float64).reshape(-1, 3)
+    n_verts = len(ref_v)
+
+    # Compute vertex normals from the mesh
+    indices = ref["indices"]
+    n_idx = len(indices)
+    ref_normals = np.zeros_like(ref_v)
+    for tri in range(0, n_idx, 3):
+        i0, i1, i2 = indices[tri], indices[tri + 1], indices[tri + 2]
+        v0, v1, v2 = ref_v[i0], ref_v[i1], ref_v[i2]
+        face_normal = np.cross(v1 - v0, v2 - v0)
+        ref_normals[i0] += face_normal
+        ref_normals[i1] += face_normal
+        ref_normals[i2] += face_normal
+    norms = np.linalg.norm(ref_normals, axis=1, keepdims=True)
+    norms[norms < 1e-12] = 1.0
+    ref_normals = ref_normals / norms
+
+    # Resolve target vs distvec
+    if target is None and distvec is None:
+        raise ValueError("Provide either `target` or `distvec`.")
+    if target is not None and distvec is not None:
+        raise ValueError("Supply only one of `target` or `distvec`, not both.")
+
+    if distvec is not None:
+        signed_distances = np.asarray(distvec, dtype=np.float64).ravel()
+        if len(signed_distances) != n_verts:
+            raise ValueError(
+                f"`distvec` must have {n_verts} values, got {len(signed_distances)}."
+            )
+        displacement = ref_normals * signed_distances[:, None]
+        target_vertices = ref_v + displacement
+    else:
+        tgt = _to_mesh(target)
+        tgt_v = np.array(tgt["vertices"], dtype=np.float64).reshape(-1, 3)
+        target_vertices = tgt_v
+        if len(tgt_v) != n_verts:
+            raise ValueError(
+                f"`reference` and `target` must have the same number of vertices "
+                f"({n_verts} vs {len(tgt_v)})."
+            )
+        displacement = tgt_v - ref_v
+        signed_distances = np.sum(displacement * ref_normals, axis=1)
+
+    # Compute limits
+    if limits is None:
+        abs_max = max(float(np.max(np.abs(signed_distances))), 1e-6)
+        limits = (-abs_max, abs_max)
+
+    # Build the mesh with custom vertex attributes
+    colors_list = [str(c) for c in colorramp]
+    mesh = deepcopy(ref)
+    mesh["name"] = name or ref.get("name", "meshDist")
+    mesh["material"] = shader_material3d(
+        name="comparisonHeatmap",
+        vertex=_comparison_heatmap_vertex_shader(),
+        fragment=_comparison_heatmap_fragment_shader(),
+        attributes=["position", "referenceNormal", "comparisonPosition"],
+        uniforms={
+            "diffMin": float(limits[0]),
+            "diffMax": float(limits[1]),
+            "alpha": float(alpha),
+        },
+        textures={
+            "colorRamp": {
+                "type": "gradient",
+                "colors": colors_list,
+                "width": 256,
+                "height": 1,
+            },
+        },
+        alpha=alpha,
+        backface_culling=False,
+    )
+    mesh["vertex_attributes"] = {
+        "comparisonPosition": {
+            "data": target_vertices.ravel().tolist(),
+            "size": 3,
+        },
+        "referenceNormal": {
+            "data": ref_normals.ravel().tolist(),
+            "size": 3,
+        },
+    }
+    if wireframe:
+        mesh["wireframe"] = True
+
+    mesh["heatmap_legend"] = {
+        "title": "Difference Scale",
+        "subtitle": "Signed displacement",
+        "colorramp": colors_list,
+        "diff_min": float(limits[0]),
+        "diff_max": float(limits[1]),
+    }
+
+    # Displacement vectors overlay
+    displace_scale = 0.0
+    if displace is True:
+        displace_scale = 1.0
+    elif isinstance(displace, (int, float)) and displace:
+        displace_scale = float(displace)
+
+    if displace_scale > 0:
+        displaced = ref_v + displacement * displace_scale
+        seg_points: list[list[float]] = []
+        for vi in range(n_verts):
+            seg_points.append(ref_v[vi].tolist())
+            seg_points.append(displaced[vi].tolist())
+
+        # Color each segment by its signed distance using the colorramp
+        seg_colors = _map_values_to_colors(
+            signed_distances, limits, colors_list
+        )
+
+        seg_obj = {
+            "type": "segments3d",
+            "points": seg_points,
+            "color": seg_colors,
+            "alpha": 1.0,
+            "width": 1,
+        }
+        if alpha <= 0:
+            # Hide the mesh surface but keep it for camera framing
+            mesh["visible"] = False
+        return [mesh, seg_obj]
+
+    return mesh
+
+
+def _comparison_heatmap_vertex_shader() -> str:
+    return "\n".join([
+        "precision highp float;",
+        "attribute vec3 position;",
+        "attribute vec3 referenceNormal;",
+        "attribute vec3 comparisonPosition;",
+        "uniform mat4 worldViewProjection;",
+        "uniform float diffMin;",
+        "uniform float diffMax;",
+        "varying float vRampT;",
+        "varying float vLight;",
+        "void main(void) {",
+        "  vec3 normalDir = normalize(referenceNormal);",
+        "  float diffValue = dot(comparisonPosition - position, referenceNormal);",
+        "  float diffSpan = max(diffMax - diffMin, 0.000001);",
+        "  vRampT = clamp((diffValue - diffMin) / diffSpan, 0.0, 1.0);",
+        "  vLight = 0.4 + 0.6 * abs(dot(normalDir, normalize(vec3(0.35, 0.8, 0.45))));",
+        "  gl_Position = worldViewProjection * vec4(position, 1.0);",
+        "}",
+    ])
+
+
+def _comparison_heatmap_fragment_shader() -> str:
+    return "\n".join([
+        "precision highp float;",
+        "uniform float alpha;",
+        "uniform sampler2D colorRamp;",
+        "varying float vRampT;",
+        "varying float vLight;",
+        "void main(void) {",
+        "  vec3 vColor = texture2D(colorRamp, vec2(vRampT, 0.5)).rgb;",
+        "  gl_FragColor = vec4(vColor * vLight, alpha);",
+        "}",
+    ])
+
+
+def _compute_projection_dirs(
+    verts_3d: "np.ndarray",
+    mode: str,
+) -> "np.ndarray":
+    """Compute per-vertex projection directions for signed displacement.
+
+    Parameters
+    ----------
+    verts_3d : ndarray, shape (n_verts, 3)
+        Vertex positions.
+    mode : str
+        One of ``"normal"``, ``"radial"``, ``"longitudinal"``,
+        ``"circumferential"``.  The ``"normal"`` mode is handled externally
+        (requires face indices), so this function only handles the PCA-based
+        cylindrical modes.
+
+    Returns
+    -------
+    ndarray, shape (n_verts, 3)
+        Unit direction vectors per vertex.
+    """
+    import numpy as np
+
+    centroid = verts_3d.mean(axis=0)
+    centered = verts_3d - centroid
+    cov = centered.T @ centered
+    _eigenvalues, eigenvectors = np.linalg.eigh(cov)
+    # Principal axis = eigenvector with largest eigenvalue (last column)
+    long_axis = eigenvectors[:, -1]
+
+    if mode == "longitudinal":
+        # Same direction for every vertex: along the tube axis
+        return np.broadcast_to(long_axis, verts_3d.shape).copy()
+
+    # Radial: component of (vertex - centroid) perpendicular to long axis
+    proj_on_axis = np.outer(centered @ long_axis, long_axis)
+    radial = centered - proj_on_axis
+    radial_norms = np.linalg.norm(radial, axis=1, keepdims=True)
+    radial_dirs = radial / np.maximum(radial_norms, 1e-12)
+
+    if mode == "radial":
+        return radial_dirs
+
+    if mode == "circumferential":
+        # Tangent to the circle: cross(long_axis, radial_dir)
+        circ = np.cross(long_axis, radial_dirs)
+        circ_norms = np.linalg.norm(circ, axis=1, keepdims=True)
+        return circ / np.maximum(circ_norms, 1e-12)
+
+    raise ValueError(
+        f"Unknown projection mode {mode!r}. "
+        "Use True, 'normal', 'radial', 'longitudinal', or 'circumferential'."
+    )
+
+
+_SIGNED_MODES = frozenset({"normal", "radial", "longitudinal", "circumferential"})
+
+
+def displacement_heatmap3d(
+    reference_meshes: list[Any],
+    target_meshes: list[Any],
+    *,
+    name: str | None = None,
+    colorramp: Sequence[str] = ("#1d4ed8", "#f8fafc", "#b91c1c"),
+    limits: tuple[float, float] | None = None,
+    alpha: float = 1.0,
+    wireframe: bool = False,
+    displace: bool | float = False,
+    signed: bool | str = False,
+) -> dict[str, Any] | list[dict[str, Any]]:
+    """Build an animated heatmap mesh that shows per-vertex displacement.
+
+    The returned mesh morphs through the *reference_meshes* geometry while a
+    shader colors each vertex by ``|target[i] - reference[i]|``, computed live
+    via the normal channel.
+
+    Parameters
+    ----------
+    reference_meshes : list
+        Ordered list of reference mesh dicts/arrays (one per phase).
+        The geometry of these meshes is what gets rendered.
+    target_meshes : list
+        Ordered list of target mesh dicts/arrays (one per phase, same topology).
+        The displacement ``target[i] - reference[i]`` is encoded into the
+        normal channel so the shader can compute magnitude per vertex.
+    colorramp : sequence of color strings
+        Gradient used for the heatmap (low → mid → high).
+    limits : (min, max) tuple, optional
+        Clamp range for the color scale.  When ``None``, the range is
+        ``[0, p95]`` of the displacement magnitudes across all phases.
+        In ``signed`` mode, auto-limits are symmetric: ``(-p95, +p95)``.
+    alpha : float
+        Opacity of the heatmap surface.
+    wireframe : bool
+        Whether to render as wireframe.
+    displace : bool or float
+        Whether to overlay per-vertex displacement vectors.  ``True`` uses
+        scale 1.0; a float specifies the scale factor.  Combined with
+        ``alpha=0`` this shows only the displacement vectors.
+    signed : bool or str
+        Controls how displacement is projected to produce the color value.
+
+        - ``False`` (default): unsigned magnitude ``|displacement|``.
+        - ``True`` or ``"normal"``: signed projection onto outward-facing
+          surface normals computed from the mesh faces.  Works for any
+          closed mesh.
+        - ``"radial"``: signed projection onto the radial direction from the
+          mesh's PCA-estimated long axis.  Ideal for tube-like structures
+          (cardiac walls, blood vessels, bone shafts) where surface normals
+          may have non-radial components that cause artifacts from
+          twist/shear.
+        - ``"longitudinal"``: signed projection along the PCA long axis.
+        - ``"circumferential"``: signed projection tangent to the circular
+          cross-section (perpendicular to both radial and longitudinal).
+
+        For signed modes, negative = inward/shortening (blue by default),
+        positive = outward/lengthening (red), zero = center of the ramp
+        (white).
+    """
+    import numpy as np
+
+    # Normalize signed parameter: True → "normal", str validated, False stays
+    if signed is True:
+        signed_mode: str | None = "normal"
+    elif isinstance(signed, str):
+        signed_mode = signed.lower()
+        if signed_mode not in _SIGNED_MODES:
+            raise ValueError(
+                f"signed={signed!r} not recognised. "
+                f"Use one of: True, {', '.join(repr(m) for m in sorted(_SIGNED_MODES))}."
+            )
+    else:
+        signed_mode = None  # unsigned magnitude
+
+    if len(reference_meshes) != len(target_meshes):
+        raise ValueError(
+            "`reference_meshes` and `target_meshes` must have the same length."
+        )
+    if len(reference_meshes) < 2:
+        raise ValueError("Need at least 2 phases for an animated heatmap.")
+
+    # Normalize all meshes to babylon_mesh dicts
+    def _to_mesh(m: Any) -> dict[str, Any]:
+        if isinstance(m, dict) and m.get("type") == "mesh3d":
+            return m
+        return as_babylon_mesh(m)
+
+    refs = [_to_mesh(m) for m in reference_meshes]
+    tgts = [_to_mesh(m) for m in target_meshes]
+
+    n_verts = len(refs[0]["vertices"])
+
+    # Compute displacement vectors per phase: target - reference
+    displacements: list[list[float]] = []
+    all_magnitudes: list[float] = []
+    # For signed mode: per-phase signed scalars stored in normal.x
+    signed_normals: list[list[float]] = []
+    all_signed: list[float] = []
+    for ref, tgt in zip(refs, tgts):
+        ref_v = np.array(ref["vertices"], dtype=np.float64)
+        tgt_v = np.array(tgt["vertices"], dtype=np.float64)
+        disp = tgt_v - ref_v
+        displacements.append(disp.tolist())
+        # Per-vertex magnitudes for limit computation
+        mags = np.sqrt(disp[0::3] ** 2 + disp[1::3] ** 2 + disp[2::3] ** 2)
+        all_magnitudes.extend(mags.tolist())
+
+        if signed_mode is not None:
+            disp_3d = disp.reshape(-1, 3)
+            verts_3d = ref_v.reshape(-1, 3)
+
+            if signed_mode == "normal":
+                # Project onto outward-facing surface normals
+                faces = ref.get("indices") or ref.get("faces")
+                if faces is None:
+                    raise ValueError(
+                        "signed=True (normal mode) requires reference meshes "
+                        "with face indices"
+                    )
+                if isinstance(faces[0], (int, float)):
+                    faces = [
+                        [int(faces[j]), int(faces[j + 1]), int(faces[j + 2])]
+                        for j in range(0, len(faces), 3)
+                    ]
+                vnormals = _compute_vertex_normals(ref_v.tolist(), faces)
+                proj_dirs = vnormals
+            else:
+                # PCA-based cylindrical decomposition
+                proj_dirs = _compute_projection_dirs(verts_3d, signed_mode)
+
+            signed_proj = np.sum(disp_3d * proj_dirs, axis=1)
+            all_signed.extend(signed_proj.tolist())
+            # Encode signed scalar in normal channel as (s, 0, 0) per vertex
+            signed_nrm: list[float] = []
+            for s in signed_proj:
+                signed_nrm.extend([float(s), 0.0, 0.0])
+            signed_normals.append(signed_nrm)
+
+    # Auto-compute limits if not provided
+    if limits is None:
+        if signed_mode is not None:
+            abs_vals = np.abs(np.array(all_signed))
+            diff_max = float(np.percentile(abs_vals, 95))
+            diff_max = max(diff_max, 1e-6)
+            limits = (-diff_max, diff_max)
+        else:
+            mag_arr = np.array(all_magnitudes)
+            diff_max = float(np.percentile(mag_arr, 95))
+            diff_max = max(diff_max, 1e-6)
+            limits = (0.0, diff_max)
+
+    # Build the morph sequence with displacement vectors as normals.
+    # Use the ref mesh dicts directly (they're already babylon_mesh format).
+    phase_meshes = []
+    for i, ref in enumerate(refs):
+        m = deepcopy(ref)
+        m["name"] = f"{name or 'heatmap'}-phase-{i}"
+        phase_meshes.append(m)
+
+    # In signed mode, store signed scalars in normal channel;
+    # otherwise store full displacement vectors.
+    normals_data = signed_normals if signed_mode else displacements
+
+    seq_mesh = morph_sequence3d(
+        phase_meshes,
+        name=name or "heatmap",
+        normals_per_phase=normals_data,
+    )
+
+    # Apply shader material
+    is_signed = signed_mode is not None
+    colors_list = [str(c) for c in colorramp]
+    seq_mesh["material"] = shader_material3d(
+        name="displacementHeatmap",
+        vertex=_displacement_heatmap_vertex_shader(signed=is_signed),
+        fragment=_displacement_heatmap_fragment_shader(),
+        attributes=["position", "normal"],
+        uniforms={
+            "diffMin": float(limits[0]),
+            "diffMax": float(limits[1]),
+            "alpha": float(alpha),
+        },
+        textures={
+            "colorRamp": {
+                "type": "gradient",
+                "colors": colors_list,
+                "width": 256,
+                "height": 1,
+            },
+        },
+        alpha=alpha,
+        backface_culling=False,
+    )
+
+    if wireframe:
+        seq_mesh["wireframe"] = True
+
+    # Attach limit metadata for legend/diagnostics
+    seq_mesh["heatmap_legend"] = {
+        "title": f"Displacement ({signed_mode})" if signed_mode else "Displacement",
+        "colorramp": colors_list,
+        "diff_min": float(limits[0]),
+        "diff_max": float(limits[1]),
+    }
+
+    # Displacement vectors overlay
+    displace_scale = 0.0
+    if displace is True:
+        displace_scale = 1.0
+    elif isinstance(displace, (int, float)) and displace:
+        displace_scale = float(displace)
+
+    if displace_scale > 0:
+        # Build animated displacement vectors as a wireframe mesh3d with
+        # morph targets.  Each segment is a degenerate triangle so that
+        # wireframe rendering draws a line from start → end.  The existing
+        # morph-sequence animation system interpolates vertex positions
+        # automatically.
+        #
+        # Colors are animated via the normal channel + shader (same approach
+        # as the heatmap surface).  Each vector's two vertices store the
+        # per-vertex scalar in ``normal.x`` so the shader maps it through
+        # the color ramp every frame.
+        n_v = n_verts  # flat xyz count
+        n_pts = n_v // 3  # actual vertex count
+
+        # Degenerate-triangle indices (shared across all phases)
+        seg_indices: list[int] = []
+        for vi in range(n_pts):
+            seg_indices.extend([2 * vi, 2 * vi + 1, 2 * vi])
+
+        # Build per-phase segment meshes + per-phase normals for the shader
+        seg_phase_meshes: list[dict[str, Any]] = []
+        vec_normals_per_phase: list[list[float]] = []
+        for phase_i in range(len(refs)):
+            ref_v = np.array(refs[phase_i]["vertices"], dtype=np.float64)
+            disp_v = np.array(displacements[phase_i], dtype=np.float64)
+            displaced = ref_v + disp_v * displace_scale
+
+            # Compute per-vertex scalar for this phase
+            if signed_mode and signed_normals:
+                phase_signed = np.array(signed_normals[phase_i], dtype=np.float64)
+                phase_vals = phase_signed[0::3]  # signed scalar per vertex
+            else:
+                phase_vals = np.sqrt(
+                    disp_v[0::3] ** 2 + disp_v[1::3] ** 2 + disp_v[2::3] ** 2
+                )
+
+            # Interleave vertices: [sx0,sy0,sz0, ex0,ey0,ez0, ...]
+            # Interleave normals:  [(val0,0,0), (val0,0,0), ...]
+            # Both start and end vertex of each segment get the same scalar.
+            seg_verts: list[float] = []
+            seg_nrms: list[float] = []
+            for vi in range(n_pts):
+                bi = vi * 3
+                seg_verts.extend([
+                    float(ref_v[bi]), float(ref_v[bi + 1]), float(ref_v[bi + 2]),
+                    float(displaced[bi]), float(displaced[bi + 1]), float(displaced[bi + 2]),
+                ])
+                val = float(phase_vals[vi])
+                seg_nrms.extend([val, 0.0, 0.0, val, 0.0, 0.0])
+
+            seg_phase_meshes.append({
+                "type": "mesh3d",
+                "name": f"{name or 'heatmap'}-vectors-{phase_i}",
+                "vertices": seg_verts,
+                "indices": seg_indices,
+            })
+            vec_normals_per_phase.append(seg_nrms)
+
+        vec_seq = morph_sequence3d(
+            seg_phase_meshes,
+            name=f"{name or 'heatmap'}-vectors",
+            normals_per_phase=vec_normals_per_phase,
+        )
+        vec_seq["wireframe"] = True
+
+        # Use the displacement-heatmap shader so colors animate per-phase.
+        # The shader reads normal.x (signed scalar) or length(normal)
+        # (unsigned magnitude) and maps through the color ramp texture.
+        # wireframe MUST be in the material spec because applyMaterial()
+        # uses primitive.material and skips legacyMaterialSpec().
+        vec_shader = shader_material3d(
+            name="vectorHeatmap",
+            vertex=_displacement_heatmap_vertex_shader(signed=is_signed),
+            fragment=_displacement_heatmap_fragment_shader(),
+            attributes=["position", "normal"],
+            uniforms={
+                "diffMin": float(limits[0]),
+                "diffMax": float(limits[1]),
+                "alpha": 1.0,
+            },
+            textures={
+                "colorRamp": {
+                    "type": "gradient",
+                    "colors": colors_list,
+                    "width": 256,
+                    "height": 1,
+                },
+            },
+            alpha=1.0,
+            backface_culling=False,
+        )
+        vec_shader["wireframe"] = True
+        vec_seq["material"] = vec_shader
+
+        if alpha <= 0:
+            # Don't include the surface mesh at all — it would bloat the
+            # camera bounds and push the vectors to a tiny portion of the
+            # viewport.
+            return [vec_seq]
+        return [seq_mesh, vec_seq]
+
+    return seq_mesh
 
 
 def points3d(

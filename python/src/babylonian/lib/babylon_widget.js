@@ -23,13 +23,25 @@ HTMLWidgets.widget({
 
     // Create a scene
     var scene = new BABYLON.Scene(engine);
+    // Match rgl/OpenGL conventions: right-handed coordinates and CCW front-face
+    // winding so meshes generated with rgl/OpenGL conventions render the
+    // outside surface (not the interior) when backface culling is on.
+    scene.useRightHandedSystem = true;
     scene.clearColor = defaultSceneBackground.clone();
+
+    // Canonical default framing angles. Used both at construction time and
+    // re-asserted in frameScene() so baseCameraState.offset has a scene-
+    // independent direction (otherwise ArcRotateCamera.setTarget rebuilds
+    // alpha/beta from the pre-setTarget world position, yielding a different
+    // base direction for each scene's bounding-box center).
+    var DEFAULT_CAMERA_ALPHA = -Math.PI / 2;
+    var DEFAULT_CAMERA_BETA = Math.PI / 2.2;
 
     // Create a camera
     var camera = new BABYLON.ArcRotateCamera(
       "camera",
-      -Math.PI / 2,
-      Math.PI / 2.2,
+      DEFAULT_CAMERA_ALPHA,
+      DEFAULT_CAMERA_BETA,
       10,
       new BABYLON.Vector3(0, 0, 0),
       scene
@@ -76,6 +88,31 @@ HTMLWidgets.widget({
     uiLayer.style.fontSize = "12px";
     uiLayer.style.lineHeight = "1.4";
     el.appendChild(uiLayer);
+    var transportLayer = document.createElement("div");
+    transportLayer.style.position = "absolute";
+    transportLayer.style.bottom = "0";
+    transportLayer.style.left = "0";
+    transportLayer.style.right = "0";
+    transportLayer.style.zIndex = "10";
+    transportLayer.style.display = "none";
+    transportLayer.style.padding = "8px 12px";
+    transportLayer.style.background = "rgba(255,255,255,0.92)";
+    transportLayer.style.borderTop = "1px solid rgba(15,23,42,0.12)";
+    transportLayer.style.fontFamily = "Menlo, Monaco, Consolas, monospace";
+    transportLayer.style.fontSize = "12px";
+    el.appendChild(transportLayer);
+
+    var transportState = {
+      config: null,
+      playing: false,
+      progress: 0,
+      lastTimestamp: null,
+      targets: [],
+      playBtn: null,
+      slider: null,
+      label: null
+    };
+
     var legendLayer = document.createElement("div");
     legendLayer.style.position = "absolute";
     legendLayer.style.left = "12px";
@@ -569,6 +606,9 @@ HTMLWidgets.widget({
           scene
         );
         target.setPositions(spec.vertices);
+        if (spec.normals && Array.isArray(spec.normals) && spec.normals.length) {
+          target.setNormals(spec.normals);
+        }
         manager.addTarget(target);
       });
       mesh.morphTargetManager = manager;
@@ -607,6 +647,238 @@ HTMLWidgets.widget({
       }
     }
 
+    function applySequenceProgress(progress) {
+      if (!transportState.config || !transportState.targets.length) {
+        return;
+      }
+      var N = transportState.config.num_segments;
+      var p = Math.max(0, Math.min(1, progress));
+      var scaled = p * N;
+      var segment = Math.min(Math.floor(scaled), N - 1);
+      var local_t = scaled - segment;
+      if (p >= 1) {
+        segment = N - 1;
+        local_t = 1;
+      }
+
+      transportState.targets.forEach(function(tgt) {
+        // Always update morph target influences (keeps editor panel in sync)
+        for (var i = 0; i < N; i++) {
+          var influence;
+          if (segment === 0) {
+            influence = (i === 0) ? local_t : 0;
+          } else if (i === segment - 1) {
+            influence = 1 - local_t;
+          } else if (i === segment) {
+            influence = local_t;
+          } else {
+            influence = 0;
+          }
+          setMorphTargetInfluence(tgt.meshNode, tgt.primitive, i, influence);
+        }
+
+        // CPU-side vertex buffer update — required for ShaderMaterial which
+        // doesn't support BabylonJS's GPU morph target system, but also safe
+        // for all material types as a fallback.
+        if (tgt.phasePositions) {
+          var mesh = tgt.meshNode;
+          var nFloats = tgt.phasePositions[0].length;
+          // Determine the two phases to interpolate:
+          // segment 0: lerp(base, phase[0], local_t)  where phase[0] = target[0]
+          // segment s>0: lerp(phase[s-1], phase[s], local_t)
+          var phaseA, phaseB;
+          if (segment === 0) {
+            phaseA = tgt.phasePositions[0];   // base
+            phaseB = tgt.phasePositions[1];   // target[0]
+          } else {
+            phaseA = tgt.phasePositions[segment];     // target[s-1]
+            phaseB = tgt.phasePositions[segment + 1]; // target[s]
+          }
+
+          var out = tgt._interpBuffer || new Float32Array(nFloats);
+          tgt._interpBuffer = out;
+          var oneMinusT = 1 - local_t;
+          for (var k = 0; k < nFloats; k++) {
+            out[k] = oneMinusT * phaseA[k] + local_t * phaseB[k];
+          }
+          mesh.updateVerticesData(BABYLON.VertexBuffer.PositionKind, out);
+
+          // Normals (used by displacement heatmap shader for encoding displacement)
+          if (tgt.phaseNormals) {
+            var normA, normB;
+            if (segment === 0) {
+              normA = tgt.phaseNormals[0];
+              normB = tgt.phaseNormals[1];
+            } else {
+              normA = tgt.phaseNormals[segment];
+              normB = tgt.phaseNormals[segment + 1];
+            }
+            var nout = tgt._normInterpBuffer || new Float32Array(normA.length);
+            tgt._normInterpBuffer = nout;
+            for (var k2 = 0; k2 < normA.length; k2++) {
+              nout[k2] = oneMinusT * normA[k2] + local_t * normB[k2];
+            }
+            mesh.updateVerticesData(BABYLON.VertexBuffer.NormalKind, nout);
+          }
+        }
+      });
+      transportState.progress = p;
+    }
+
+    function initTransportPlayback(animConfig, objects, editableTargets) {
+      var meshTarget = animConfig.mesh_target;
+      var matched = [];
+
+      for (var i = 0; i < editableTargets.length; i++) {
+        var target = editableTargets[i];
+        if (target.primitiveType !== "mesh3d") continue;
+        if (!target.primitive || !target.primitive.morph_sequence) continue;
+        if (meshTarget === null || meshTarget === undefined) {
+          matched.push({meshNode: target.node, primitive: target.primitive});
+        } else if (typeof meshTarget === "string" && target.primitive.name === meshTarget) {
+          matched.push({meshNode: target.node, primitive: target.primitive});
+        } else if (typeof meshTarget === "number" && target.index === meshTarget) {
+          matched.push({meshNode: target.node, primitive: target.primitive});
+        } else if (Array.isArray(meshTarget)) {
+          for (var mi = 0; mi < meshTarget.length; mi++) {
+            var sel = meshTarget[mi];
+            if ((typeof sel === "string" && target.primitive.name === sel) ||
+                (typeof sel === "number" && target.index === sel)) {
+              matched.push({meshNode: target.node, primitive: target.primitive});
+              break;
+            }
+          }
+        }
+      }
+
+      console.log("[babylonian] initTransportPlayback: editableTargets.length =", editableTargets.length,
+        "matched =", matched.length, "mesh_target =", meshTarget);
+      matched.forEach(function(m, idx) {
+        var mgr = m.meshNode.morphTargetManager;
+        console.log("[babylonian]   target[" + idx + "] name=" + (m.meshNode.name || "?") +
+          " numTargets=" + (mgr ? mgr.numTargets : "NO_MGR") +
+          " morph_sequence=" + JSON.stringify(m.primitive.morph_sequence));
+      });
+
+      if (!matched.length) {
+        console.warn("[babylonian] No morph sequence meshes matched — transport bar will not appear.");
+        return;
+      }
+
+      // Cache per-phase vertex positions and normals for CPU-side interpolation.
+      // phasePositions[0] = base mesh positions, phasePositions[1..N] = morph target positions.
+      // This is required for ShaderMaterial (which doesn't support GPU morph targets)
+      // and provides a robust fallback for all material types.
+      matched.forEach(function(m) {
+        var mesh = m.meshNode;
+        var specs = normalizeMorphTargetSpecs(m.primitive);
+        var basePositions = mesh.getVerticesData(BABYLON.VertexBuffer.PositionKind);
+        if (basePositions && specs.length) {
+          var phases = [new Float32Array(basePositions)];
+          for (var ti = 0; ti < specs.length; ti++) {
+            if (specs[ti].vertices) {
+              phases.push(new Float32Array(specs[ti].vertices));
+            }
+          }
+          m.phasePositions = phases;
+
+          // Cache normals if available (used by displacement heatmap shader)
+          var baseNormals = mesh.getVerticesData(BABYLON.VertexBuffer.NormalKind);
+          if (baseNormals && specs[0] && specs[0].normals) {
+            var normPhases = [new Float32Array(baseNormals)];
+            for (var ni = 0; ni < specs.length; ni++) {
+              if (specs[ni].normals) {
+                normPhases.push(new Float32Array(specs[ni].normals));
+              }
+            }
+            if (normPhases.length === phases.length) {
+              m.phaseNormals = normPhases;
+            }
+          }
+        }
+      });
+
+      transportState.config = animConfig;
+      transportState.targets = matched;
+      transportState.progress = 0;
+      transportState.playing = false;
+      transportState.lastTimestamp = null;
+
+      transportLayer.innerHTML = "";
+      var row = document.createElement("div");
+      row.style.display = "flex";
+      row.style.alignItems = "center";
+      row.style.gap = "8px";
+
+      var playBtn = document.createElement("button");
+      playBtn.textContent = "▶";
+      playBtn.style.border = "1px solid rgba(15,23,42,0.2)";
+      playBtn.style.background = "rgba(255,255,255,0.8)";
+      playBtn.style.borderRadius = "4px";
+      playBtn.style.cursor = "pointer";
+      playBtn.style.fontSize = "14px";
+      playBtn.style.width = "28px";
+      playBtn.style.height = "28px";
+      playBtn.style.padding = "0";
+      playBtn.style.lineHeight = "28px";
+      playBtn.style.textAlign = "center";
+      playBtn.style.flexShrink = "0";
+
+      var slider = document.createElement("input");
+      slider.type = "range";
+      slider.min = "0";
+      slider.max = "1";
+      slider.step = "0.001";
+      slider.value = "0";
+      slider.style.flex = "1";
+      slider.style.margin = "0";
+
+      var label = document.createElement("span");
+      label.style.minWidth = "48px";
+      label.style.textAlign = "right";
+      label.style.color = "#334155";
+      label.style.flexShrink = "0";
+      label.textContent = "1 / " + (animConfig.num_segments + 1);
+
+      function updateLabel() {
+        var N = transportState.config.num_segments;
+        var phase = Math.min(Math.floor(transportState.progress * N) + 1, N + 1);
+        label.textContent = phase + " / " + (N + 1);
+      }
+
+      playBtn.addEventListener("click", function() {
+        transportState.playing = !transportState.playing;
+        playBtn.textContent = transportState.playing ? "❚❚" : "▶";
+        if (transportState.playing) {
+          transportState.lastTimestamp = null;
+        }
+      });
+
+      slider.addEventListener("input", function() {
+        var val = Number(slider.value);
+        applySequenceProgress(val);
+        updateLabel();
+        transportState.playing = false;
+        playBtn.textContent = "▶";
+        transportState.lastTimestamp = null;
+      });
+
+      row.appendChild(playBtn);
+      row.appendChild(slider);
+      row.appendChild(label);
+      transportLayer.appendChild(row);
+      transportLayer.style.display = "block";
+
+      transportState.playBtn = playBtn;
+      transportState.slider = slider;
+      transportState.label = label;
+
+      if (animConfig.autoplay) {
+        transportState.playing = true;
+        playBtn.textContent = "❚❚";
+      }
+    }
+
     function legacyMaterialSpec(primitive) {
       if (!primitive.color && primitive.alpha === undefined && primitive.specularity === undefined && primitive.wireframe === undefined && primitive.vertex_colors === undefined) {
         return null;
@@ -641,11 +913,17 @@ HTMLWidgets.widget({
         material.wireframe = !!spec.wireframe;
       }
 
+      if (spec.disable_lighting) {
+        material.disableLighting = true;
+      }
+
       if (spec.alpha !== undefined) {
         material.alpha = spec.alpha;
         if (spec.alpha < 1) {
-          material.needDepthPrePass = false;
-          material.separateCullingPass = false;
+          // A depth pre-pass writes depth-only first, so subsequent alpha-blended
+          // fragments from the same mesh don't z-fight against each other.
+          material.needDepthPrePass = true;
+          material.separateCullingPass = true;
           if (material.forceDepthWrite !== undefined) {
             material.forceDepthWrite = false;
           }
@@ -2175,28 +2453,36 @@ HTMLWidgets.widget({
       }
 
       var view = sceneOptions.view;
-      if (view.camera) {
-        var normalizedCamera = normalizeCameraSyncState(view.camera);
-        if (normalizedCamera) {
-          camera.setTarget(new BABYLON.Vector3(
-            normalizedCamera.target[0],
-            normalizedCamera.target[1],
-            normalizedCamera.target[2]
-          ));
-          camera.alpha = normalizedCamera.alpha;
-          camera.beta = normalizedCamera.beta;
-          camera.radius = normalizedCamera.radius;
-          return;
-        }
-      }
 
       var zoom = Number(view.zoom);
       if (!isFinite(zoom) || zoom <= 0) {
         zoom = 1;
       }
 
+      // Prefer the relative userMatrix path: it rotates around the *new*
+      // scene's bounds.center and uses a zoom-scaled radius. The absolute
+      // view.camera block is captured in scene-original coordinates, so when
+      // the saved state is reapplied to a scene whose center/scale differs
+      // (e.g. a subset of the original meshes) using it directly would point
+      // the camera at the wrong target.
       var userMatrix = view.userMatrix;
-      if (!Array.isArray(userMatrix) || userMatrix.length < 3) {
+      var hasUserMatrix = Array.isArray(userMatrix) && userMatrix.length >= 3;
+
+      if (!hasUserMatrix) {
+        if (view.camera) {
+          var normalizedCamera = normalizeCameraSyncState(view.camera);
+          if (normalizedCamera) {
+            camera.setTarget(new BABYLON.Vector3(
+              normalizedCamera.target[0],
+              normalizedCamera.target[1],
+              normalizedCamera.target[2]
+            ));
+            camera.alpha = normalizedCamera.alpha;
+            camera.beta = normalizedCamera.beta;
+            camera.radius = normalizedCamera.radius;
+            return;
+          }
+        }
         camera.radius = baseCameraState.radius / zoom;
         return;
       }
@@ -4023,19 +4309,26 @@ HTMLWidgets.widget({
         state.ui.materialPbrFields.style.display = "none";
       }
 
+      var hasAnimatedSequence = meshTargets.some(function(target) {
+        return target.primitive && target.primitive.morph_sequence;
+      });
       var morphTargets = [];
-      meshTargets.forEach(function(target) {
-        normalizeMorphTargetSpecs(target.primitive).forEach(function(spec, index) {
-          morphTargets.push({
-            target: target,
-            spec: spec,
-            index: index
+      if (!hasAnimatedSequence) {
+        meshTargets.forEach(function(target) {
+          normalizeMorphTargetSpecs(target.primitive).forEach(function(spec, index) {
+            morphTargets.push({
+              target: target,
+              spec: spec,
+              index: index
+            });
           });
         });
-      });
-      state.ui.morphsSection.style.display = morphTargets.length ? "block" : "none";
+      }
+      state.ui.morphsSection.style.display = (morphTargets.length || hasAnimatedSequence) ? "block" : "none";
       state.ui.morphsPanel.innerHTML = "";
-      if (morphTargets.length) {
+      if (hasAnimatedSequence) {
+        state.ui.morphsPanel.textContent = "Controlled by animation transport.";
+      } else if (morphTargets.length) {
         morphTargets.forEach(function(item) {
           var wrapper = document.createElement("div");
           wrapper.style.marginBottom = "10px";
@@ -4947,16 +5240,35 @@ HTMLWidgets.widget({
       }
 
       camera.setTarget(center);
+      // ArcRotateCamera.setTarget calls rebuildAnglesAndRadius(), which
+      // recomputes alpha/beta to preserve the pre-setTarget world position
+      // relative to the new target. That makes baseCameraState.offset's
+      // direction depend on where `center` is in world space, so the same
+      // captured userMatrix would rotate two scenes by different amounts.
+      // Pin alpha/beta to the canonical defaults so the base direction is
+      // scene-independent.
+      camera.alpha = DEFAULT_CAMERA_ALPHA;
+      camera.beta = DEFAULT_CAMERA_BETA;
       camera.radius = radius * 2.5;
       camera.lowerRadiusLimit = radius * 0.2;
       camera.upperRadiusLimit = radius * 20;
       camera.minZ = Math.max(radius / 1000, 0.01);
       camera.maxZ = Math.max(radius * 100, 1000);
       currentSceneBounds = {min: min.clone(), max: max.clone(), center: center.clone(), radius: radius};
+      // camera.position is computed lazily by Babylon and may still hold the
+      // value left by setTarget/rebuildAnglesAndRadius at this point. Compute
+      // the canonical offset directly from the pinned alpha/beta/radius so
+      // baseCameraState.offset's direction is identical across every scene,
+      // regardless of where center sits in world space.
+      var canonicalOffset = new BABYLON.Vector3(
+        Math.cos(DEFAULT_CAMERA_ALPHA) * Math.sin(DEFAULT_CAMERA_BETA),
+        Math.cos(DEFAULT_CAMERA_BETA),
+        Math.sin(DEFAULT_CAMERA_ALPHA) * Math.sin(DEFAULT_CAMERA_BETA)
+      ).scale(camera.radius);
       baseCameraState = {
         target: center.clone(),
         radius: camera.radius,
-        offset: camera.position.subtract(center),
+        offset: canonicalOffset,
         up: camera.upVector.clone()
       };
 
@@ -5020,6 +5332,8 @@ HTMLWidgets.widget({
       var lines = [];
       var colors = [];
       var fallback = BABYLON.Color4.FromColor3(BABYLON.Color3.FromHexString("#111111"), primitive.alpha === undefined ? 1 : primitive.alpha);
+      var alpha = primitive.alpha === undefined ? 1 : Number(primitive.alpha);
+      var width = primitive.width === undefined ? 1 : Number(primitive.width);
 
       for (var i = 0; i < primitive.points.length; i += 2) {
         var segmentColor = coerceColor4(
@@ -5033,6 +5347,65 @@ HTMLWidgets.widget({
           new BABYLON.Vector3(primitive.points[i + 1][0], primitive.points[i + 1][1], primitive.points[i + 1][2])
         ]);
         colors.push([segmentColor, segmentColor]);
+      }
+
+      if (isFinite(width) && width > 1) {
+        // Render each segment as a small tube so width is honoured. We merge
+        // the per-segment tubes into one mesh so the editor still sees a
+        // single primitive node.
+        var allPoints = [];
+        for (var p = 0; p < lines.length; p++) {
+          allPoints.push(lines[p][0]);
+          allPoints.push(lines[p][1]);
+        }
+        var radius = polylineTubeRadius(allPoints, width);
+        var tubeMeshes = [];
+        for (var s = 0; s < lines.length; s++) {
+          var segMesh = BABYLON.MeshBuilder.CreateTube(
+            name + "-seg-" + s,
+            {
+              path: lines[s],
+              radius: radius,
+              tessellation: 8,
+              cap: BABYLON.Mesh.CAP_ALL,
+              updatable: false
+            },
+            scene
+          );
+          var segMat = new BABYLON.StandardMaterial(name + "-seg-mat-" + s, scene);
+          var segCol = colors[s][0];
+          segMat.diffuseColor = new BABYLON.Color3(segCol.r, segCol.g, segCol.b);
+          segMat.emissiveColor = segMat.diffuseColor;
+          segMat.specularColor = new BABYLON.Color3(0, 0, 0);
+          segMat.disableLighting = true;
+          if (alpha < 1) {
+            segMat.alpha = alpha;
+            segMat.needDepthPrePass = true;
+          }
+          segMesh.material = segMat;
+          managedMaterials.push(segMat);
+          tubeMeshes.push(segMesh);
+        }
+
+        if (tubeMeshes.length === 1) {
+          var single = registerNode(tubeMeshes[0]);
+          single.isPickable = false;
+          return single;
+        }
+
+        var merged = registerNode(BABYLON.Mesh.MergeMeshes(
+          tubeMeshes,
+          true,    // disposeSource
+          true,    // allow32BitIndices
+          undefined,
+          false,
+          true     // multiMultiMaterials: keep per-segment materials
+        ));
+        if (merged) {
+          merged.isPickable = false;
+          merged.name = name;
+          return merged;
+        }
       }
 
       var lineSystem = registerNode(BABYLON.MeshBuilder.CreateLineSystem(
@@ -5052,15 +5425,74 @@ HTMLWidgets.widget({
       var points = primitive.points.map(function(coords) {
         return new BABYLON.Vector3(coords[0], coords[1], coords[2]);
       });
+      var width = primitive.width === undefined ? 1 : Number(primitive.width);
+      var color3 = coerceColor3(primitive.color, BABYLON.Color3.FromHexString("#111111"));
+      var alpha = primitive.alpha === undefined ? 1 : Number(primitive.alpha);
+
+      if (isFinite(width) && width > 1) {
+        var radius = polylineTubeRadius(points, width);
+        var tube = registerNode(BABYLON.MeshBuilder.CreateTube(
+          name,
+          {
+            path: points,
+            radius: radius,
+            tessellation: 12,
+            cap: BABYLON.Mesh.CAP_ALL,
+            updatable: false
+          },
+          scene
+        ));
+        var tubeMaterial = new BABYLON.StandardMaterial(name + "-mat", scene);
+        tubeMaterial.diffuseColor = color3;
+        tubeMaterial.emissiveColor = color3;
+        tubeMaterial.specularColor = new BABYLON.Color3(0, 0, 0);
+        tubeMaterial.disableLighting = true;
+        if (alpha < 1) {
+          tubeMaterial.alpha = alpha;
+          tubeMaterial.needDepthPrePass = true;
+        }
+        tube.material = tubeMaterial;
+        tube.isPickable = false;
+        managedMaterials.push(tubeMaterial);
+        return tube;
+      }
+
       var line = registerNode(BABYLON.MeshBuilder.CreateLines(
         name,
         {points: points, updatable: false},
         scene
       ));
-      line.color = coerceColor3(primitive.color, BABYLON.Color3.FromHexString("#111111"));
-      line.alpha = primitive.alpha === undefined ? 1 : Number(primitive.alpha);
+      line.color = color3;
+      line.alpha = alpha;
       line.isPickable = false;
       return line;
+    }
+
+    function polylineTubeRadius(points, width) {
+      // Width = 1 keeps the thin CreateLines path. For width > 1 we render a
+      // tube whose radius scales with width and the visible scene scale so
+      // lines remain visible across very small or very large meshes.
+      var sceneRadius = currentSceneBounds && currentSceneBounds.radius
+        ? currentSceneBounds.radius
+        : null;
+
+      if (!sceneRadius && points && points.length >= 2) {
+        var minV = points[0].clone();
+        var maxV = points[0].clone();
+        for (var i = 1; i < points.length; i++) {
+          minV = BABYLON.Vector3.Minimize(minV, points[i]);
+          maxV = BABYLON.Vector3.Maximize(maxV, points[i]);
+        }
+        sceneRadius = BABYLON.Vector3.Distance(minV, maxV) * 0.5;
+      }
+
+      if (!isFinite(sceneRadius) || sceneRadius <= 0) {
+        sceneRadius = 1;
+      }
+
+      // Roughly mimic rgl::lineWidth pixel-style scaling: width 1 ≈ 0.0015 of
+      // the scene radius, scaling linearly from there.
+      return Math.max(1e-5, width * 0.0015 * sceneRadius);
     }
 
     function registerEditableTarget(targets, primitive, index, node, kind, label, extras) {
@@ -5882,6 +6314,39 @@ HTMLWidgets.widget({
       if (activeInteractionState && activeInteractionState.mode === "edit_scene3d") {
         updateLightHelpers(activeInteractionState);
       }
+      if (transportState.playing && transportState.config) {
+        var now = performance.now();
+        if (transportState.lastTimestamp !== null) {
+          var dt = (now - transportState.lastTimestamp) / 1000;
+          var N = transportState.config.num_segments;
+          var duration = N / transportState.config.fps;
+          var dp = dt / duration;
+          var nextProgress = transportState.progress + dp;
+          if (nextProgress >= 1) {
+            if (transportState.config.loop) {
+              nextProgress = nextProgress % 1;
+            } else {
+              nextProgress = 1;
+              transportState.playing = false;
+              if (transportState.playBtn) {
+                transportState.playBtn.textContent = "▶";
+              }
+            }
+          }
+          applySequenceProgress(nextProgress);
+          if (transportState.slider) {
+            transportState.slider.value = String(transportState.progress);
+          }
+          if (transportState.label) {
+            var phase = Math.min(Math.floor(transportState.progress * N) + 1, N + 1);
+            transportState.label.textContent = phase + " / " + (N + 1);
+          }
+        }
+        transportState.lastTimestamp = now;
+      } else {
+        transportState.lastTimestamp = null;
+      }
+
       // Explicitly render the GizmoManager's utility layer.  In some
       // contexts (e.g. anywidget) the automatic UtilityLayerRenderer
       // observer doesn't fire, so gizmos attach but aren't visible.
@@ -6014,7 +6479,11 @@ HTMLWidgets.widget({
             if (primitive.vertex_colors) {
               vertexData.colors = primitive.vertex_colors;
             }
-            BABYLON.VertexData.ComputeNormals(vertexData.positions, vertexData.indices, normals);
+            if (primitive.normals && Array.isArray(primitive.normals) && primitive.normals.length) {
+              normals = primitive.normals;
+            } else {
+              BABYLON.VertexData.ComputeNormals(vertexData.positions, vertexData.indices, normals);
+            }
             vertexData.normals = normals;
             // Morph targets require an updatable geometry buffer on Babylon meshes.
             vertexData.applyToMesh(babylonMesh, true);
@@ -6023,6 +6492,9 @@ HTMLWidgets.widget({
             applyMorphTarget(babylonMesh, primitive);
             applyTransform(babylonMesh, primitive);
             applyMaterial(babylonMesh, primitive);
+            if (primitive.visible === false) {
+              babylonMesh.isVisible = false;
+            }
             registerEditableTarget(editableTargets, primitive, i, babylonMesh, "mesh");
             if (!primaryMesh) {
               primaryMesh = babylonMesh;
@@ -6103,6 +6575,16 @@ HTMLWidgets.widget({
           applyViewOptions(currentSceneBounds, currentSceneOptions);
           renderAxes(currentSceneBounds, currentSceneOptions);
           schedulePoseStatePublish();
+        }
+
+        transportState.config = null;
+        transportState.playing = false;
+        transportState.targets = [];
+        transportLayer.style.display = "none";
+        transportLayer.innerHTML = "";
+        var animConfig = currentSceneOptions && currentSceneOptions.animation;
+        if (animConfig && animConfig.type === "morph_sequence") {
+          initTransportPlayback(animConfig, objects, editableTargets);
         }
 
       },
