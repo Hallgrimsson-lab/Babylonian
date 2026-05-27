@@ -709,7 +709,7 @@ aha_segments3d <- function(
         j_next <- (j %% n_circ) + 1L
         edge_lengths[j] <- sqrt(sum((vmat[j, ] - vmat[j_next, ])^2))
       }
-      tube_radius <- mean(edge_lengths) * 0.075
+      tube_radius <- mean(edge_lengths) * 0.04
     }
     tube_segments <- as.integer(max(tube_segments, 3L))
 
