@@ -4026,6 +4026,208 @@ def displacement_heatmap3d(
     return seq_mesh
 
 
+def aha_segments3d(
+    meshes: list[Any],
+    *,
+    n_long: int = 21,
+    n_circ: int = 24,
+    color: str = "#c0c0c0",
+    alpha: float = 0.8,
+    name: str | None = None,
+    style: str = "tube",
+    tube_radius: float | None = None,
+    tube_segments: int = 6,
+) -> dict[str, Any]:
+    import numpy as np
+
+    if style not in ("tube", "wireframe"):
+        raise ValueError(f"`style` must be 'tube' or 'wireframe', got {style!r}")
+    n_long = int(n_long)
+    n_circ = int(n_circ)
+    n_rings = n_long - 1
+
+    if len(meshes) < 2:
+        raise ValueError("`meshes` must have at least 2 phases.")
+
+    ring_rows = [0]
+    if n_rings > 7:
+        ring_rows.append(7)
+    if n_rings > 14:
+        ring_rows.append(14)
+    if n_rings > 17:
+        ring_rows.append(17)
+
+    ring_paths = []
+    for r in ring_rows:
+        ring_paths.append(list(range(r * n_circ, r * n_circ + n_circ)))
+
+    sector_paths: list[list[int]] = []
+    basal_w = n_circ // 6
+    apical_w = n_circ // 4
+
+    for s in range(6):
+        j = s * basal_w
+        sector_paths.append([i * n_circ + j for i in range(0, min(8, n_long))])
+    if n_rings > 7:
+        for s in range(6):
+            j = s * basal_w
+            sector_paths.append([i * n_circ + j for i in range(7, min(15, n_long))])
+    if n_rings > 14:
+        for s in range(4):
+            j = s * apical_w
+            sector_paths.append([i * n_circ + j for i in range(14, min(18, n_long))])
+
+    all_paths = [(p, True) for p in ring_paths] + [(p, False) for p in sector_paths]
+
+    if len(all_paths) == 0:
+        raise ValueError("No AHA segment boundaries found for the given grid dimensions.")
+
+    if style == "tube":
+        if tube_radius is None:
+            v1 = meshes[0]["vertices"] if isinstance(meshes[0], dict) else as_babylon_mesh(meshes[0])["vertices"]
+            vmat = np.array(v1, dtype=np.float64).reshape(-1, 3)
+            edge_lens = np.array([
+                np.linalg.norm(vmat[j] - vmat[(j + 1) % n_circ])
+                for j in range(n_circ)
+            ])
+            tube_radius = float(np.mean(edge_lens) * 0.04)
+        tube_segments = max(int(tube_segments), 3)
+
+        angles = np.linspace(0, 2 * np.pi, tube_segments, endpoint=False)
+        cos_a = np.cos(angles)
+        sin_a = np.sin(angles)
+
+        phase_meshes = []
+        for pi, m in enumerate(meshes):
+            md = m if isinstance(m, dict) and m.get("type") == "mesh3d" else as_babylon_mesh(m)
+            vmat = np.array(md["vertices"], dtype=np.float64).reshape(-1, 3)
+
+            all_verts: list[float] = []
+            all_indices: list[int] = []
+            v_offset = 0
+
+            for path_indices, closed in all_paths:
+                path_mat = vmat[path_indices]
+                N = len(path_indices)
+                if N < 2:
+                    continue
+
+                tangents = np.zeros((N, 3))
+                for i in range(N):
+                    if closed:
+                        p_prev = path_mat[(i - 1) % N]
+                        p_next = path_mat[(i + 1) % N]
+                    else:
+                        p_prev = path_mat[max(i - 1, 0)]
+                        p_next = path_mat[min(i + 1, N - 1)]
+                    tv = p_next - p_prev
+                    tl = np.linalg.norm(tv)
+                    tangents[i] = tv / tl if tl > 1e-12 else np.array([0.0, 0.0, 1.0])
+
+                path_center = path_mat.mean(axis=0)
+                normals = np.zeros((N, 3))
+                for i in range(N):
+                    outward = path_mat[i] - path_center
+                    outward -= np.dot(outward, tangents[i]) * tangents[i]
+                    ol = np.linalg.norm(outward)
+                    if ol > 1e-12:
+                        normals[i] = outward / ol
+                    else:
+                        seed = np.array([1.0, 0.0, 0.0]) if abs(tangents[i, 0]) < 0.9 else np.array([0.0, 1.0, 0.0])
+                        nv = np.cross(tangents[i], seed)
+                        normals[i] = nv / np.linalg.norm(nv)
+
+                tube_verts = np.zeros((N * tube_segments, 3))
+                for i in range(N):
+                    bv = np.cross(tangents[i], normals[i])
+                    for s in range(tube_segments):
+                        offset = tube_radius * (cos_a[s] * normals[i] + sin_a[s] * bv)
+                        tube_verts[i * tube_segments + s] = path_mat[i] + offset
+
+                n_tube_rings = N if closed else N - 1
+                for i in range(n_tube_rings):
+                    i_next = (i + 1) % N if closed else i + 1
+                    for s in range(tube_segments):
+                        s_next = (s + 1) % tube_segments
+                        v00 = v_offset + i * tube_segments + s
+                        v01 = v_offset + i * tube_segments + s_next
+                        v10 = v_offset + i_next * tube_segments + s
+                        v11 = v_offset + i_next * tube_segments + s_next
+                        all_indices.extend([v00, v01, v10, v01, v11, v10])
+
+                all_verts.extend(tube_verts.ravel().tolist())
+                v_offset += N * tube_segments
+
+            phase_meshes.append({
+                "type": "mesh3d",
+                "name": f"{name or 'aha-segments'}-phase-{pi + 1}",
+                "vertices": all_verts,
+                "indices": all_indices,
+            })
+
+        seq_mesh = morph_sequence3d(phase_meshes, name=name or "aha-segments")
+        seq_mesh["color"] = color
+        seq_mesh["alpha"] = alpha
+        seq_mesh["unlit"] = True
+        seq_mesh["renderingGroupId"] = 1
+        return seq_mesh
+
+    # wireframe style
+    def _aha_segment(ring: int, circ: int) -> int:
+        if ring < 7:
+            return 1 + circ // (n_circ // 6)
+        elif ring < 14:
+            return 7 + circ // (n_circ // 6)
+        elif ring < 17:
+            return 13 + circ // (n_circ // 4)
+        else:
+            return 17
+
+    boundary_edges: list[tuple[int, int]] = []
+    for i in range(n_rings):
+        for j in range(n_circ):
+            seg = _aha_segment(i, j)
+            j_next = (j + 1) % n_circ
+            seg_right = _aha_segment(i, j_next)
+            if seg != seg_right:
+                boundary_edges.append((i * n_circ + j_next, (i + 1) * n_circ + j_next))
+            if i < n_rings - 1:
+                seg_below = _aha_segment(i + 1, j)
+                if seg != seg_below:
+                    boundary_edges.append(((i + 1) * n_circ + j, (i + 1) * n_circ + j_next))
+
+    n_edges = len(boundary_edges)
+    if n_edges == 0:
+        raise ValueError("No AHA segment boundaries found.")
+
+    seg_indices: list[int] = []
+    for ei in range(n_edges):
+        idx0 = ei * 2
+        seg_indices.extend([idx0, idx0 + 1, idx0])
+
+    phase_meshes = []
+    for pi, m in enumerate(meshes):
+        md = m if isinstance(m, dict) and m.get("type") == "mesh3d" else as_babylon_mesh(m)
+        all_verts = np.array(md["vertices"], dtype=np.float64).reshape(-1, 3)
+        seg_verts: list[float] = []
+        for v0_idx, v1_idx in boundary_edges:
+            seg_verts.extend(all_verts[v0_idx].tolist())
+            seg_verts.extend(all_verts[v1_idx].tolist())
+        phase_meshes.append({
+            "type": "mesh3d",
+            "name": f"{name or 'aha-segments'}-phase-{pi + 1}",
+            "vertices": seg_verts,
+            "indices": seg_indices,
+        })
+
+    seq_mesh = morph_sequence3d(phase_meshes, name=name or "aha-segments")
+    seq_mesh["wireframe"] = True
+    seq_mesh["color"] = color
+    seq_mesh["alpha"] = alpha
+    seq_mesh["zOffset"] = -4
+    return seq_mesh
+
+
 def points3d(
     x: Any,
     y: Any = None,

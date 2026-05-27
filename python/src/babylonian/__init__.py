@@ -1,4 +1,5 @@
 from .core import (
+    aha_segments3d,
     as_babylon_light,
     BabylonScene,
     Scene,
@@ -58,6 +59,7 @@ from .interaction import (
 __all__ = [
     "BabylonScene",
     "Scene",
+    "aha_segments3d",
     "apply_scene_state",
     "as_babylon_light",
     "as_babylon_mesh",
