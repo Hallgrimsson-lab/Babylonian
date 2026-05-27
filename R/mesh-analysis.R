@@ -613,7 +613,7 @@ displacement_heatmap3d <- function(
         signed_proj <- compute_principal_strains(
           verts_mat, tgt_mat, face_idx, signed_mode
         )
-        proj_dirs_per_phase[[i]] <- NULL
+        proj_dirs_per_phase[i] <- list(NULL)
       } else if (signed_mode == "normal") {
         proj_dirs <- vertex_normals_from_mesh(refs[[i]])
         signed_proj <- rowSums(disp_mat * proj_dirs)
