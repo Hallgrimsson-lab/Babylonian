@@ -13,44 +13,23 @@ HTMLWidgets.widget({
     el.appendChild(canvas);
     el.style.position = "relative";
 
-    // Create a Babylon.js engine
-    var engine = new BABYLON.Engine(canvas, true, {
-      preserveDrawingBuffer: true,
-      stencil: true
-    });
+    // -- Deferred engine creation --
+    // Browsers cap active WebGL contexts at ~16.  When a page has many
+    // widgets (e.g. a Quarto report with 20+ panels), eagerly creating an
+    // engine for each one evicts the oldest contexts before the user ever
+    // scrolls to them.  We defer BABYLON.Engine creation until the widget's
+    // container first intersects the viewport.
+    var engine = null;
+    var scene = null;
+    var camera = null;
+    var defaultLights = null;
+    var _engineReady = false;
+    var _pendingRenderValue = null;
 
     var defaultSceneBackground = new BABYLON.Color4(0.98, 0.98, 0.98, 1);
 
-    // Create a scene
-    var scene = new BABYLON.Scene(engine);
-    // Match rgl/OpenGL conventions: right-handed coordinates and CCW front-face
-    // winding so meshes generated with rgl/OpenGL conventions render the
-    // outside surface (not the interior) when backface culling is on.
-    scene.useRightHandedSystem = true;
-    scene.clearColor = defaultSceneBackground.clone();
-
-    // Canonical default framing angles. Used both at construction time and
-    // re-asserted in frameScene() so baseCameraState.offset has a scene-
-    // independent direction (otherwise ArcRotateCamera.setTarget rebuilds
-    // alpha/beta from the pre-setTarget world position, yielding a different
-    // base direction for each scene's bounding-box center).
     var DEFAULT_CAMERA_ALPHA = -Math.PI / 2;
     var DEFAULT_CAMERA_BETA = Math.PI / 2.2;
-
-    // Create a camera
-    var camera = new BABYLON.ArcRotateCamera(
-      "camera",
-      DEFAULT_CAMERA_ALPHA,
-      DEFAULT_CAMERA_BETA,
-      10,
-      new BABYLON.Vector3(0, 0, 0),
-      scene
-    );
-    camera.fov = 0.6;
-    camera.minZ = 0.01;
-    camera.wheelPrecision = 12;
-    camera.wheelDeltaPercentage = 0.08;
-    camera.attachControl(canvas, true);
 
     function createDefaultLights() {
       var keyLight = new BABYLON.HemisphericLight("light", new BABYLON.Vector3(0, 1, 0), scene);
@@ -60,7 +39,68 @@ HTMLWidgets.widget({
       return [keyLight, fillLight];
     }
 
-    var defaultLights = createDefaultLights();
+    function _bootEngine() {
+      if (_engineReady) return;
+      _engineReady = true;
+
+      engine = new BABYLON.Engine(canvas, true, {
+        preserveDrawingBuffer: true,
+        stencil: true
+      });
+
+      scene = new BABYLON.Scene(engine);
+      scene.useRightHandedSystem = true;
+      scene.clearColor = defaultSceneBackground.clone();
+
+      camera = new BABYLON.ArcRotateCamera(
+        "camera",
+        DEFAULT_CAMERA_ALPHA,
+        DEFAULT_CAMERA_BETA,
+        10,
+        new BABYLON.Vector3(0, 0, 0),
+        scene
+      );
+      camera.fov = 0.6;
+      camera.minZ = 0.01;
+      camera.wheelPrecision = 12;
+      camera.wheelDeltaPercentage = 0.08;
+      camera.attachControl(canvas, true);
+
+      defaultLights = createDefaultLights();
+
+      _startRenderLoop();
+
+      window.addEventListener("resize", function () {
+        engine.resize();
+        updateAxisLabels();
+        renderScaleBar(currentSceneBounds, currentSceneOptions);
+        schedulePoseStatePublish();
+      });
+      camera.onViewMatrixChangedObservable.add(function() {
+        schedulePoseStatePublish();
+      });
+
+      // If renderValue was called before the engine existed, apply now
+      if (_pendingRenderValue) {
+        var payload = _pendingRenderValue;
+        _pendingRenderValue = null;
+        _widgetInstance.renderValue(payload);
+      }
+    }
+
+    // Visibility observer — boot engine on first intersection
+    if (typeof IntersectionObserver !== "undefined") {
+      var _bootObserver = new IntersectionObserver(function(entries) {
+        if (entries[0].isIntersecting) {
+          _bootObserver.disconnect();
+          _bootEngine();
+        }
+      }, { threshold: 0, rootMargin: "200px" });
+      _bootObserver.observe(el);
+    } else {
+      // Fallback for environments without IntersectionObserver
+      _bootEngine();
+    }
     var digitizeObserver = null;
     var managedNodes = [];
     var managedMaterials = [];
@@ -890,7 +930,9 @@ HTMLWidgets.widget({
         specular: primitive.specularity,
         alpha: primitive.alpha,
         wireframe: primitive.wireframe,
-        backface_culling: false
+        backface_culling: false,
+        zOffset: primitive.zOffset,
+        disable_lighting: primitive.unlit
       };
 
       if (primitive.vertex_colors) {
@@ -915,6 +957,9 @@ HTMLWidgets.widget({
 
       if (spec.disable_lighting) {
         material.disableLighting = true;
+        if (material.diffuseColor) {
+          material.emissiveColor = material.diffuseColor.clone();
+        }
       }
 
       if (spec.alpha !== undefined) {
@@ -941,6 +986,10 @@ HTMLWidgets.widget({
             material.forceDepthWrite = true;
           }
         }
+      }
+
+      if (spec.zOffset !== undefined) {
+        material.zOffset = spec.zOffset;
       }
 
       if (mesh && spec.use_vertex_colors) {
@@ -6301,79 +6350,71 @@ HTMLWidgets.widget({
       updateAxisLabels();
     }
 
-    // Render the scene
+    // -- Render loop (called once from _bootEngine) --
     var _renderFrameCount = 0;
-    engine.runRenderLoop(function () {
-      scene.render();
-      _renderFrameCount++;
-      if (axisLabelState.length) {
-        updateAxisLabels();
-      }
-      renderScaleBar(currentSceneBounds, currentSceneOptions);
-      applySceneClipping(currentSceneOptions);
-      if (activeInteractionState && activeInteractionState.mode === "edit_scene3d") {
-        updateLightHelpers(activeInteractionState);
-      }
-      if (transportState.playing && transportState.config) {
-        var now = performance.now();
-        if (transportState.lastTimestamp !== null) {
-          var dt = (now - transportState.lastTimestamp) / 1000;
-          var N = transportState.config.num_segments;
-          var duration = N / transportState.config.fps;
-          var dp = dt / duration;
-          var nextProgress = transportState.progress + dp;
-          if (nextProgress >= 1) {
-            if (transportState.config.loop) {
-              nextProgress = nextProgress % 1;
-            } else {
-              nextProgress = 1;
-              transportState.playing = false;
-              if (transportState.playBtn) {
-                transportState.playBtn.textContent = "▶";
+    function _startRenderLoop() {
+      engine.runRenderLoop(function () {
+        scene.render();
+        _renderFrameCount++;
+        if (axisLabelState.length) {
+          updateAxisLabels();
+        }
+        renderScaleBar(currentSceneBounds, currentSceneOptions);
+        applySceneClipping(currentSceneOptions);
+        if (activeInteractionState && activeInteractionState.mode === "edit_scene3d") {
+          updateLightHelpers(activeInteractionState);
+        }
+        if (transportState.playing && transportState.config) {
+          var now = performance.now();
+          if (transportState.lastTimestamp !== null) {
+            var dt = (now - transportState.lastTimestamp) / 1000;
+            var N = transportState.config.num_segments;
+            var duration = N / transportState.config.fps;
+            var dp = dt / duration;
+            var nextProgress = transportState.progress + dp;
+            if (nextProgress >= 1) {
+              if (transportState.config.loop) {
+                nextProgress = nextProgress % 1;
+              } else {
+                nextProgress = 1;
+                transportState.playing = false;
+                if (transportState.playBtn) {
+                  transportState.playBtn.textContent = "▶";
+                }
               }
             }
+            applySequenceProgress(nextProgress);
+            if (transportState.slider) {
+              transportState.slider.value = String(transportState.progress);
+            }
+            if (transportState.label) {
+              var phase = Math.min(Math.floor(transportState.progress * N) + 1, N + 1);
+              transportState.label.textContent = phase + " / " + (N + 1);
+            }
           }
-          applySequenceProgress(nextProgress);
-          if (transportState.slider) {
-            transportState.slider.value = String(transportState.progress);
-          }
-          if (transportState.label) {
-            var phase = Math.min(Math.floor(transportState.progress * N) + 1, N + 1);
-            transportState.label.textContent = phase + " / " + (N + 1);
+          transportState.lastTimestamp = now;
+        } else {
+          transportState.lastTimestamp = null;
+        }
+
+        if (_renderFrameCount > 1 && activeInteractionState && activeInteractionState.gizmoManager) {
+          var ul = activeInteractionState.gizmoManager.utilityLayer
+                || activeInteractionState.gizmoManager._defaultUtilityLayer;
+          if (ul && ul.utilityLayerScene) {
+            ul.render();
           }
         }
-        transportState.lastTimestamp = now;
-      } else {
-        transportState.lastTimestamp = null;
-      }
+      });
+    }
 
-      // Explicitly render the GizmoManager's utility layer.  In some
-      // contexts (e.g. anywidget) the automatic UtilityLayerRenderer
-      // observer doesn't fire, so gizmos attach but aren't visible.
-      // Skip the first frame so the main scene has fully rendered first.
-      if (_renderFrameCount > 1 && activeInteractionState && activeInteractionState.gizmoManager) {
-        var ul = activeInteractionState.gizmoManager.utilityLayer
-              || activeInteractionState.gizmoManager._defaultUtilityLayer;
-        if (ul && ul.utilityLayerScene) {
-          ul.render();
-        }
-      }
-    });
-
-    // Resize the engine on window resize
-    window.addEventListener("resize", function () {
-      engine.resize();
-      updateAxisLabels();
-      renderScaleBar(currentSceneBounds, currentSceneOptions);
-      schedulePoseStatePublish();
-    });
-    camera.onViewMatrixChangedObservable.add(function() {
-      schedulePoseStatePublish();
-    });
-
-    return {
+    var _widgetInstance = {
 
       renderValue: function(x) {
+        // If engine not yet created, stash payload for _bootEngine to apply
+        if (!_engineReady) {
+          _pendingRenderValue = x;
+          return;
+        }
         var payload = Array.isArray(x) ? {objects: x, interaction: null} : x;
         var objects = payload.objects || [];
         var interaction = payload.interaction || null;
@@ -6492,6 +6533,9 @@ HTMLWidgets.widget({
             applyMorphTarget(babylonMesh, primitive);
             applyTransform(babylonMesh, primitive);
             applyMaterial(babylonMesh, primitive);
+            if (primitive.renderingGroupId !== undefined) {
+              babylonMesh.renderingGroupId = primitive.renderingGroupId;
+            }
             if (primitive.visible === false) {
               babylonMesh.isVisible = false;
             }
@@ -6594,10 +6638,12 @@ HTMLWidgets.widget({
         // Resize the canvas
         canvas.width = width;
         canvas.height = height;
-        engine.resize();
+        if (engine) engine.resize();
 
       }
 
     };
+
+    return _widgetInstance;
   }
 });

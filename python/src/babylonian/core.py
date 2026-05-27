@@ -3111,7 +3111,7 @@ def _displacement_heatmap_vertex_shader(signed: bool = False) -> str:
         "uniform float diffMax;",
         "varying float vRampT;",
         "void main(void) {",
-        "  float mag = length(normal);",
+        "  float mag = normal.x;",
         "  float diffSpan = max(diffMax - diffMin, 0.000001);",
         "  vRampT = clamp((mag - diffMin) / diffSpan, 0.0, 1.0);",
         "  gl_Position = worldViewProjection * vec4(position, 1.0);",
@@ -3838,9 +3838,18 @@ def displacement_heatmap3d(
         m["name"] = f"{name or 'heatmap'}-phase-{i}"
         phase_meshes.append(m)
 
-    # In signed mode, store signed scalars in normal channel;
-    # otherwise store full displacement vectors.
-    normals_data = signed_normals if signed_mode else displacements
+    if signed_mode:
+        normals_data = signed_normals
+    else:
+        # Pre-compute per-vertex magnitude and encode as [mag, 0, 0] so
+        # morph interpolation lerps the scalar, matching vector overlay.
+        normals_data = []
+        for disp in displacements:
+            arr = np.array(disp).reshape(-1, 3)
+            mags = np.linalg.norm(arr, axis=1)
+            nrm = np.zeros_like(arr)
+            nrm[:, 0] = mags
+            normals_data.append(nrm.ravel().tolist())
 
     seq_mesh = morph_sequence3d(
         phase_meshes,

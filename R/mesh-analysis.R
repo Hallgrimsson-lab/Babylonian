@@ -488,10 +488,124 @@ normalize_displace_scale <- function(x) {
 # -- AHA 17-segment boundary overlay -----------------------------------
 
 
+# Internal: 3-vector cross product
+.cross3 <- function(a, b) {
+  c(a[2L] * b[3L] - a[3L] * b[2L],
+    a[3L] * b[1L] - a[1L] * b[3L],
+    a[1L] * b[2L] - a[2L] * b[1L])
+}
+
+# Internal: generate tube mesh around a polyline path
+.tube_mesh <- function(path_mat, radius, n_seg, closed = FALSE) {
+  N <- nrow(path_mat)
+  if (N < 2L) return(list(vertices = numeric(0), indices = integer(0), n_verts = 0L))
+
+  tangents <- matrix(0, N, 3L)
+  for (i in seq_len(N)) {
+    if (closed) {
+      p_prev <- path_mat[((i - 2L) %% N) + 1L, ]
+      p_next <- path_mat[(i %% N) + 1L, ]
+    } else {
+      p_prev <- if (i > 1L) path_mat[i - 1L, ] else path_mat[i, ]
+      p_next <- if (i < N) path_mat[i + 1L, ] else path_mat[i, ]
+    }
+    tv <- p_next - p_prev
+    tl <- sqrt(sum(tv * tv))
+    tangents[i, ] <- if (tl > 1e-12) tv / tl else c(0, 0, 1)
+  }
+
+  path_center <- colMeans(path_mat)
+  normals <- matrix(0, N, 3L)
+  for (i in seq_len(N)) {
+    outward <- path_mat[i, ] - path_center
+    outward <- outward - sum(outward * tangents[i, ]) * tangents[i, ]
+    ol <- sqrt(sum(outward * outward))
+    if (ol > 1e-12) {
+      normals[i, ] <- outward / ol
+    } else {
+      seed <- if (abs(tangents[i, 1L]) < 0.9) c(1, 0, 0) else c(0, 1, 0)
+      nv <- .cross3(tangents[i, ], seed)
+      normals[i, ] <- nv / sqrt(sum(nv * nv))
+    }
+  }
+
+  angles <- seq(0, 2 * pi, length.out = n_seg + 1L)[seq_len(n_seg)]
+  cos_a <- cos(angles)
+  sin_a <- sin(angles)
+
+  n_verts <- N * n_seg
+  verts <- numeric(n_verts * 3L)
+  for (i in seq_len(N)) {
+    nv <- normals[i, ]
+    bv <- .cross3(tangents[i, ], nv)
+    base_idx <- (i - 1L) * n_seg * 3L
+    for (s in seq_len(n_seg)) {
+      offset <- radius * (cos_a[s] * nv + sin_a[s] * bv)
+      pt <- path_mat[i, ] + offset
+      vi <- base_idx + (s - 1L) * 3L
+      verts[vi + 1L] <- pt[1L]
+      verts[vi + 2L] <- pt[2L]
+      verts[vi + 3L] <- pt[3L]
+    }
+  }
+
+  n_tube_rings <- if (closed) N else N - 1L
+  indices <- integer(n_tube_rings * n_seg * 6L)
+  k <- 1L
+  for (i in seq_len(n_tube_rings) - 1L) {
+    i_next <- if (closed) (i + 1L) %% N else i + 1L
+    for (s in seq_len(n_seg) - 1L) {
+      s_next <- (s + 1L) %% n_seg
+      v00 <- i * n_seg + s
+      v01 <- i * n_seg + s_next
+      v10 <- i_next * n_seg + s
+      v11 <- i_next * n_seg + s_next
+      indices[k] <- v00; k <- k + 1L
+      indices[k] <- v01; k <- k + 1L
+      indices[k] <- v10; k <- k + 1L
+      indices[k] <- v01; k <- k + 1L
+      indices[k] <- v11; k <- k + 1L
+      indices[k] <- v10; k <- k + 1L
+    }
+  }
+
+  list(vertices = verts, indices = indices, n_verts = n_verts)
+}
+
+# Internal: combine multiple tube meshes into one vertex/index buffer
+.combine_tubes <- function(tube_list) {
+  total_verts <- 0L
+  total_idx <- 0L
+  for (tb in tube_list) {
+    total_verts <- total_verts + length(tb$vertices)
+    total_idx <- total_idx + length(tb$indices)
+  }
+  verts <- numeric(total_verts)
+  indices <- integer(total_idx)
+  v_off <- 0L
+  vi <- 1L
+  ii <- 1L
+  for (tb in tube_list) {
+    nv <- length(tb$vertices)
+    ni <- length(tb$indices)
+    if (nv > 0L) {
+      verts[vi:(vi + nv - 1L)] <- tb$vertices
+      vi <- vi + nv
+    }
+    if (ni > 0L) {
+      indices[ii:(ii + ni - 1L)] <- tb$indices + v_off
+      ii <- ii + ni
+    }
+    v_off <- v_off + tb$n_verts
+  }
+  list(vertices = verts, indices = indices)
+}
+
+
 #' AHA 17-segment boundary overlay for structured LV meshes
 #'
-#' Draws the boundaries of the AHA 17-segment model as animated wireframe
-#' lines on a structured left-ventricle mesh.
+#' Draws the boundaries of the AHA 17-segment model on a structured
+#' left-ventricle mesh as smooth tubes (default) or wireframe lines.
 #'
 #' The segment assignment assumes a structured grid with \code{n_long}
 #' longitudinal rings and \code{n_circ} circumferential vertices per ring,
@@ -505,16 +619,20 @@ normalize_displace_scale <- function(x) {
 #'
 #' @param meshes A list of \code{babylon_mesh} objects (one per phase),
 #'   all sharing the same \code{n_long x n_circ} structured topology.
-#'   Used to extract per-phase vertex positions for animation.
 #' @param n_long Number of longitudinal rings (default 21).
 #' @param n_circ Number of circumferential vertices per ring (default 24).
-#' @param color Line color (default white).
-#' @param alpha Line opacity (default 1).
+#' @param color Line/tube color (default white).
+#' @param alpha Opacity (default 1).
 #' @param name Optional name for the generated mesh object.
+#' @param style \code{"tube"} (default) for smooth tube geometry, or
+#'   \code{"wireframe"} for exact mesh-edge lines.
+#' @param tube_radius Tube radius.  \code{NULL} (default) auto-computes
+#'   from average edge length.
+#' @param tube_segments Number of vertices around the tube cross-section
+#'   (default 6).
 #'
 #' @return A \code{babylon_mesh} with morph targets that animates in sync
-#'   with other morph-sequence objects.  Add it to a scene alongside
-#'   heatmap or surface meshes.
+#'   with other morph-sequence objects.
 #'
 #' @export
 aha_segments3d <- function(
@@ -523,17 +641,112 @@ aha_segments3d <- function(
   n_circ = 24L,
   color = "#ffffff",
   alpha = 1,
-  name = NULL
+  name = NULL,
+  style = c("tube", "wireframe"),
+  tube_radius = NULL,
+  tube_segments = 6L
 ) {
+  style <- match.arg(style)
   n_long <- as.integer(n_long)
   n_circ <- as.integer(n_circ)
-  n_rings <- n_long - 1L  # number of quad rings
+  n_rings <- n_long - 1L
 
   if (length(meshes) < 2L) {
     stop("`meshes` must have at least 2 phases.", call. = FALSE)
   }
 
-  # -- AHA segment assignment per quad element --
+  # -- Compute boundary paths from structured grid topology --
+  ring_rows <- integer(0)
+  if (n_rings > 7L)  ring_rows <- c(ring_rows, 7L)
+  if (n_rings > 14L) ring_rows <- c(ring_rows, 14L)
+  if (n_rings > 17L) ring_rows <- c(ring_rows, 17L)
+
+  ring_paths <- lapply(ring_rows, function(r) {
+    (r * n_circ):(r * n_circ + n_circ - 1L)
+  })
+
+  sector_paths <- list()
+  basal_w  <- n_circ %/% 6L
+  apical_w <- n_circ %/% 4L
+
+  for (s in seq_len(6L) - 1L) {
+    j <- s * basal_w
+    sector_paths[[length(sector_paths) + 1L]] <-
+      seq(0L, min(7L, n_long - 1L)) * n_circ + j
+  }
+  if (n_rings > 7L) {
+    for (s in seq_len(6L) - 1L) {
+      j <- s * basal_w
+      sector_paths[[length(sector_paths) + 1L]] <-
+        seq(7L, min(14L, n_long - 1L)) * n_circ + j
+    }
+  }
+  if (n_rings > 14L) {
+    for (s in seq_len(4L) - 1L) {
+      j <- s * apical_w
+      sector_paths[[length(sector_paths) + 1L]] <-
+        seq(14L, min(17L, n_long - 1L)) * n_circ + j
+    }
+  }
+
+  all_paths <- c(
+    lapply(ring_paths, function(p) list(indices = p, closed = TRUE)),
+    lapply(sector_paths, function(p) list(indices = p, closed = FALSE))
+  )
+
+  if (length(all_paths) == 0L) {
+    stop("No AHA segment boundaries found for the given grid dimensions.",
+         call. = FALSE)
+  }
+
+  # -- Tube style --
+  if (style == "tube") {
+    if (is.null(tube_radius)) {
+      v1 <- as.numeric(meshes[[1L]]$vertices)
+      vmat <- matrix(v1, ncol = 3L, byrow = TRUE)
+      edge_lengths <- numeric(n_circ)
+      for (j in seq_len(n_circ)) {
+        j_next <- (j %% n_circ) + 1L
+        edge_lengths[j] <- sqrt(sum((vmat[j, ] - vmat[j_next, ])^2))
+      }
+      tube_radius <- mean(edge_lengths) * 0.075
+    }
+    tube_segments <- as.integer(max(tube_segments, 3L))
+
+    phase_meshes <- vector("list", length(meshes))
+    for (pi in seq_along(meshes)) {
+      all_verts <- as.numeric(meshes[[pi]]$vertices)
+      vmat <- matrix(all_verts, ncol = 3L, byrow = TRUE)
+
+      tubes <- vector("list", length(all_paths))
+      for (ti in seq_along(all_paths)) {
+        path_info <- all_paths[[ti]]
+        path_mat <- vmat[path_info$indices + 1L, , drop = FALSE]
+        tubes[[ti]] <- .tube_mesh(path_mat, tube_radius, tube_segments,
+                                  closed = path_info$closed)
+      }
+      combined <- .combine_tubes(tubes)
+
+      phase_meshes[[pi]] <- structure(
+        list(
+          type = "mesh3d",
+          name = paste0(name %||% "aha-segments", "-phase-", pi),
+          vertices = combined$vertices,
+          indices = combined$indices
+        ),
+        class = c("babylon_mesh", "list")
+      )
+    }
+
+    seq_mesh <- morph_sequence3d(phase_meshes, name = name %||% "aha-segments")
+    seq_mesh$color <- color
+    seq_mesh$alpha <- alpha
+    seq_mesh$unlit <- TRUE
+    seq_mesh$renderingGroupId <- 1L
+    return(seq_mesh)
+  }
+
+  # -- Wireframe style (original) --
   aha_segment <- function(ring, circ) {
     if (ring < 7L) {
       1L + circ %/% (n_circ %/% 6L)
@@ -546,30 +759,21 @@ aha_segments3d <- function(
     }
   }
 
-  # -- Find boundary edges --
-  # Each edge is a pair of vertex indices (0-based)
   boundary_edges <- list()
-
   for (i in seq_len(n_rings) - 1L) {
     for (j in seq_len(n_circ) - 1L) {
       seg <- aha_segment(i, j)
-
-      # Circumferential neighbor (right)
       j_next <- (j + 1L) %% n_circ
       seg_right <- aha_segment(i, j_next)
       if (seg != seg_right) {
-        v0 <- i * n_circ + j_next
-        v1 <- (i + 1L) * n_circ + j_next
-        boundary_edges[[length(boundary_edges) + 1L]] <- c(v0, v1)
+        boundary_edges[[length(boundary_edges) + 1L]] <-
+          c(i * n_circ + j_next, (i + 1L) * n_circ + j_next)
       }
-
-      # Longitudinal neighbor (below)
       if (i < n_rings - 1L) {
         seg_below <- aha_segment(i + 1L, j)
         if (seg != seg_below) {
-          v0 <- (i + 1L) * n_circ + j
-          v1 <- (i + 1L) * n_circ + j_next
-          boundary_edges[[length(boundary_edges) + 1L]] <- c(v0, v1)
+          boundary_edges[[length(boundary_edges) + 1L]] <-
+            c((i + 1L) * n_circ + j, (i + 1L) * n_circ + j_next)
         }
       }
     }
@@ -577,14 +781,10 @@ aha_segments3d <- function(
 
   n_edges <- length(boundary_edges)
   if (n_edges == 0L) {
-    stop("No AHA segment boundaries found for the given grid dimensions.", call. = FALSE)
+    stop("No AHA segment boundaries found.", call. = FALSE)
   }
+  edge_mat <- do.call(rbind, boundary_edges)
 
-  edge_mat <- do.call(rbind, boundary_edges)  # n_edges x 2, 0-based
-
-  # -- Build per-phase wireframe meshes from boundary edges --
-  # Each edge becomes a degenerate triangle [2i, 2i+1, 2i] so wireframe
-  # rendering draws a line.
   seg_indices <- integer(n_edges * 3L)
   for (ei in seq_len(n_edges)) {
     base <- (ei - 1L) * 3L
@@ -595,14 +795,11 @@ aha_segments3d <- function(
   }
 
   phase_meshes <- vector("list", length(meshes))
-
   for (pi in seq_along(meshes)) {
     all_verts <- as.numeric(meshes[[pi]]$vertices)
-
-    # Extract boundary edge vertices: interleave start, end
     seg_verts <- numeric(n_edges * 6L)
     for (ei in seq_len(n_edges)) {
-      v0 <- edge_mat[ei, 1L]  # 0-based
+      v0 <- edge_mat[ei, 1L]
       v1 <- edge_mat[ei, 2L]
       si <- (ei - 1L) * 6L
       seg_verts[si + 1L] <- all_verts[v0 * 3L + 1L]
@@ -612,7 +809,6 @@ aha_segments3d <- function(
       seg_verts[si + 5L] <- all_verts[v1 * 3L + 2L]
       seg_verts[si + 6L] <- all_verts[v1 * 3L + 3L]
     }
-
     phase_meshes[[pi]] <- structure(
       list(
         type = "mesh3d",
@@ -624,14 +820,11 @@ aha_segments3d <- function(
     )
   }
 
-  seq_mesh <- morph_sequence3d(
-    phase_meshes,
-    name = name %||% "aha-segments"
-  )
+  seq_mesh <- morph_sequence3d(phase_meshes, name = name %||% "aha-segments")
   seq_mesh$wireframe <- TRUE
   seq_mesh$color <- color
   seq_mesh$alpha <- alpha
-
+  seq_mesh$zOffset <- -4
   seq_mesh
 }
 
@@ -811,7 +1004,25 @@ displacement_heatmap3d <- function(
     m
   })
 
-  normals_data <- if (is_signed) signed_normals else displacements
+  if (is_signed) {
+    normals_data <- signed_normals
+  } else {
+    # Pre-compute per-vertex magnitude and encode as (mag, 0, 0) so that
+    # morph-sequence interpolation lerps the scalar directly, matching the
+    # vector overlay encoding. Storing the full displacement vector and
+    # computing length() in the shader gives different mid-frame colors
+    # because |lerp(vecA, vecB, t)| != lerp(|vecA|, |vecB|, t).
+    normals_data <- lapply(displacements, function(disp) {
+      n_flat <- length(disp)
+      nrm <- numeric(n_flat)
+      nrm[seq(1L, n_flat, 3L)] <- sqrt(
+        disp[seq(1L, n_flat, 3L)]^2 +
+        disp[seq(2L, n_flat, 3L)]^2 +
+        disp[seq(3L, n_flat, 3L)]^2
+      )
+      nrm
+    })
+  }
 
   seq_mesh <- morph_sequence3d(
     phase_meshes,
@@ -1177,7 +1388,7 @@ displacement_heatmap_vertex_shader <- function(signed = FALSE) {
       "uniform float diffMax;",
       "varying float vRampT;",
       "void main(void) {",
-      "  float mag = length(normal);",
+      "  float mag = normal.x;",
       "  float diffSpan = max(diffMax - diffMin, 0.000001);",
       "  vRampT = clamp((mag - diffMin) / diffSpan, 0.0, 1.0);",
       "  gl_Position = worldViewProjection * vec4(position, 1.0);",
