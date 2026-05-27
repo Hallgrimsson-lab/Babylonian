@@ -656,7 +656,7 @@ aha_segments3d <- function(
   }
 
   # -- Compute boundary paths from structured grid topology --
-  ring_rows <- integer(0)
+  ring_rows <- 0L
   if (n_rings > 7L)  ring_rows <- c(ring_rows, 7L)
   if (n_rings > 14L) ring_rows <- c(ring_rows, 14L)
   if (n_rings > 17L) ring_rows <- c(ring_rows, 17L)
