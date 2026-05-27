@@ -3501,7 +3501,128 @@ def _compute_projection_dirs(
     )
 
 
-_SIGNED_MODES = frozenset({"normal", "radial", "longitudinal", "circumferential"})
+def _compute_principal_strains(
+    ref_verts: "np.ndarray",
+    tgt_verts: "np.ndarray",
+    faces: list[list[int]],
+    mode: str,
+) -> "np.ndarray":
+    """Compute per-vertex principal strains from surface deformation.
+
+    For each triangle, computes the 2D deformation gradient F in the local
+    tangent plane, then the Green-Lagrange strain tensor E = 0.5*(F^T F - I).
+    The eigenvalues of E are the principal strains.  Per-face values are
+    mapped to vertices via area-weighted averaging.
+
+    Parameters
+    ----------
+    ref_verts : ndarray, shape (n_verts, 3)
+        Reference vertex positions.
+    tgt_verts : ndarray, shape (n_verts, 3)
+        Deformed vertex positions.
+    faces : list of [int, int, int]
+        Triangle face indices.
+    mode : str
+        ``"max_principal"`` for epsilon_1 or ``"min_principal"`` for epsilon_2.
+
+    Returns
+    -------
+    ndarray, shape (n_verts,)
+        Per-vertex principal strain values.
+    """
+    import numpy as np
+
+    n_verts = len(ref_verts)
+    n_faces = len(faces)
+
+    # Per-face strain computation
+    face_vals = np.zeros(n_faces, dtype=np.float64)
+    face_areas = np.zeros(n_faces, dtype=np.float64)
+
+    for fi, f in enumerate(faces):
+        i0, i1, i2 = f[0], f[1], f[2]
+
+        # Reference edges
+        e1_ref = ref_verts[i1] - ref_verts[i0]
+        e2_ref = ref_verts[i2] - ref_verts[i0]
+
+        # Deformed edges
+        e1_def = tgt_verts[i1] - tgt_verts[i0]
+        e2_def = tgt_verts[i2] - tgt_verts[i0]
+
+        # Local 2D basis from reference triangle (Gram-Schmidt)
+        t1 = e1_ref.copy()
+        t1_len = np.linalg.norm(t1)
+        if t1_len < 1e-15:
+            continue
+        t1 /= t1_len
+
+        t2 = e2_ref - np.dot(e2_ref, t1) * t1
+        t2_len = np.linalg.norm(t2)
+        if t2_len < 1e-15:
+            continue
+        t2 /= t2_len
+
+        # Triangle area (for weighting)
+        face_areas[fi] = 0.5 * np.linalg.norm(np.cross(e1_ref, e2_ref))
+
+        # Project edges into local 2D coordinates
+        # Reference: columns of R_mat = [[e1·t1, e2·t1], [e1·t2, e2·t2]]
+        R_mat = np.array([
+            [np.dot(e1_ref, t1), np.dot(e2_ref, t1)],
+            [np.dot(e1_ref, t2), np.dot(e2_ref, t2)],
+        ])
+
+        # Deformed: same projection
+        D_mat = np.array([
+            [np.dot(e1_def, t1), np.dot(e2_def, t1)],
+            [np.dot(e1_def, t2), np.dot(e2_def, t2)],
+        ])
+
+        # Deformation gradient F = D @ R^{-1}
+        det_R = R_mat[0, 0] * R_mat[1, 1] - R_mat[0, 1] * R_mat[1, 0]
+        if abs(det_R) < 1e-15:
+            continue
+        R_inv = np.array([
+            [R_mat[1, 1], -R_mat[0, 1]],
+            [-R_mat[1, 0], R_mat[0, 0]],
+        ]) / det_R
+
+        F = D_mat @ R_inv
+
+        # Green-Lagrange strain: E = 0.5 * (F^T F - I)
+        E = 0.5 * (F.T @ F - np.eye(2))
+
+        # Eigenvalues of 2x2 symmetric matrix
+        eigvals = np.linalg.eigvalsh(E)
+        # eigvalsh returns ascending: eigvals[0] = min, eigvals[1] = max
+        if mode == "max_principal":
+            face_vals[fi] = eigvals[1]
+        else:
+            face_vals[fi] = eigvals[0]
+
+    # Area-weighted average to vertices
+    vert_vals = np.zeros(n_verts, dtype=np.float64)
+    vert_weights = np.zeros(n_verts, dtype=np.float64)
+
+    for fi, f in enumerate(faces):
+        w = face_areas[fi]
+        if w < 1e-15:
+            continue
+        for vi in f:
+            vert_vals[vi] += face_vals[fi] * w
+            vert_weights[vi] += w
+
+    mask = vert_weights > 1e-15
+    vert_vals[mask] /= vert_weights[mask]
+
+    return vert_vals
+
+
+_SIGNED_MODES = frozenset({
+    "normal", "radial", "longitudinal", "circumferential",
+    "max_principal", "min_principal",
+})
 
 
 def displacement_heatmap3d(
@@ -3560,10 +3681,18 @@ def displacement_heatmap3d(
         - ``"longitudinal"``: signed projection along the PCA long axis.
         - ``"circumferential"``: signed projection tangent to the circular
           cross-section (perpendicular to both radial and longitudinal).
+        - ``"max_principal"``: maximum principal strain (epsilon_1) from the
+          Green-Lagrange strain tensor.  Positive = stretching.
+        - ``"min_principal"``: minimum principal strain (epsilon_2).
+          Negative = compression.
 
         For signed modes, negative = inward/shortening (blue by default),
         positive = outward/lengthening (red), zero = center of the ramp
         (white).
+
+        When ``displace`` is enabled and a directional signed mode is active,
+        the displacement vectors are projected onto the visualized direction
+        so that vector length matches the heatmap color.
     """
     import numpy as np
 
@@ -3604,6 +3733,10 @@ def displacement_heatmap3d(
     # For signed mode: per-phase signed scalars stored in normal.x
     signed_normals: list[list[float]] = []
     all_signed: list[float] = []
+    # Per-phase projection directions (for vector overlay projection)
+    proj_dirs_per_phase: list["np.ndarray | None"] = []
+    is_principal = signed_mode in ("max_principal", "min_principal")
+
     for ref, tgt in zip(refs, tgts):
         ref_v = np.array(ref["vertices"], dtype=np.float64)
         tgt_v = np.array(tgt["vertices"], dtype=np.float64)
@@ -3617,32 +3750,59 @@ def displacement_heatmap3d(
             disp_3d = disp.reshape(-1, 3)
             verts_3d = ref_v.reshape(-1, 3)
 
-            if signed_mode == "normal":
+            if is_principal:
+                # Principal strain from Green-Lagrange tensor
+                faces_raw = ref.get("indices") or ref.get("faces")
+                if faces_raw is None:
+                    raise ValueError(
+                        "Principal strain modes require reference meshes "
+                        "with face indices"
+                    )
+                if isinstance(faces_raw[0], (int, float)):
+                    faces_list = [
+                        [int(faces_raw[j]), int(faces_raw[j + 1]), int(faces_raw[j + 2])]
+                        for j in range(0, len(faces_raw), 3)
+                    ]
+                else:
+                    faces_list = [[int(x) for x in f] for f in faces_raw]
+                tgt_3d = tgt_v.reshape(-1, 3)
+                signed_proj = _compute_principal_strains(
+                    verts_3d, tgt_3d, faces_list, signed_mode
+                )
+                proj_dirs_per_phase.append(None)  # no direction for principal
+            elif signed_mode == "normal":
                 # Project onto outward-facing surface normals
-                faces = ref.get("indices") or ref.get("faces")
-                if faces is None:
+                faces_raw = ref.get("indices") or ref.get("faces")
+                if faces_raw is None:
                     raise ValueError(
                         "signed=True (normal mode) requires reference meshes "
                         "with face indices"
                     )
-                if isinstance(faces[0], (int, float)):
-                    faces = [
-                        [int(faces[j]), int(faces[j + 1]), int(faces[j + 2])]
-                        for j in range(0, len(faces), 3)
+                if isinstance(faces_raw[0], (int, float)):
+                    faces_list = [
+                        [int(faces_raw[j]), int(faces_raw[j + 1]), int(faces_raw[j + 2])]
+                        for j in range(0, len(faces_raw), 3)
                     ]
-                vnormals = _compute_vertex_normals(ref_v.tolist(), faces)
+                else:
+                    faces_list = [[int(x) for x in f] for f in faces_raw]
+                vnormals = _compute_vertex_normals(ref_v.tolist(), faces_list)
                 proj_dirs = vnormals
+                signed_proj = np.sum(disp_3d * proj_dirs, axis=1)
+                proj_dirs_per_phase.append(proj_dirs)
             else:
                 # PCA-based cylindrical decomposition
                 proj_dirs = _compute_projection_dirs(verts_3d, signed_mode)
+                signed_proj = np.sum(disp_3d * proj_dirs, axis=1)
+                proj_dirs_per_phase.append(proj_dirs)
 
-            signed_proj = np.sum(disp_3d * proj_dirs, axis=1)
             all_signed.extend(signed_proj.tolist())
             # Encode signed scalar in normal channel as (s, 0, 0) per vertex
             signed_nrm: list[float] = []
             for s in signed_proj:
                 signed_nrm.extend([float(s), 0.0, 0.0])
             signed_normals.append(signed_nrm)
+        else:
+            proj_dirs_per_phase.append(None)
 
     # Auto-compute limits if not provided
     if limits is None:
@@ -3705,7 +3865,12 @@ def displacement_heatmap3d(
 
     # Attach limit metadata for legend/diagnostics
     seq_mesh["heatmap_legend"] = {
-        "title": f"Displacement ({signed_mode})" if signed_mode else "Displacement",
+        "title": (
+            "Strain (max principal)" if signed_mode == "max_principal"
+            else "Strain (min principal)" if signed_mode == "min_principal"
+            else f"Displacement ({signed_mode})" if signed_mode
+            else "Displacement"
+        ),
         "colorramp": colors_list,
         "diff_min": float(limits[0]),
         "diff_max": float(limits[1]),
@@ -3743,7 +3908,17 @@ def displacement_heatmap3d(
         for phase_i in range(len(refs)):
             ref_v = np.array(refs[phase_i]["vertices"], dtype=np.float64)
             disp_v = np.array(displacements[phase_i], dtype=np.float64)
-            displaced = ref_v + disp_v * displace_scale
+
+            # For directional signed modes, project vectors onto the
+            # visualized direction so length matches heatmap color.
+            phase_proj = proj_dirs_per_phase[phase_i] if phase_i < len(proj_dirs_per_phase) else None
+            if signed_mode and phase_proj is not None:
+                disp_3d = disp_v.reshape(-1, 3)
+                proj_scalar = np.sum(disp_3d * phase_proj, axis=1, keepdims=True)
+                projected_disp = (phase_proj * proj_scalar).ravel()
+                displaced = ref_v + projected_disp * displace_scale
+            else:
+                displaced = ref_v + disp_v * displace_scale
 
             # Compute per-vertex scalar for this phase
             if signed_mode and signed_normals:

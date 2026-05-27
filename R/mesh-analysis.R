@@ -524,7 +524,15 @@ normalize_displace_scale <- function(x) {
 #'     \item{\code{"circumferential"}}{Signed projection tangent to
 #'       the circular cross-section (perpendicular to both radial and
 #'       longitudinal).}
+#'     \item{\code{"max_principal"}}{Maximum principal strain (epsilon_1)
+#'       from the Green-Lagrange strain tensor.  Positive = stretching.}
+#'     \item{\code{"min_principal"}}{Minimum principal strain (epsilon_2).
+#'       Negative = compression.}
 #'   }
+#'
+#'   When \code{displace} is enabled and a directional signed mode is active,
+#'   the displacement vectors are projected onto the visualized direction
+#'   so that vector length matches the heatmap color.
 #'
 #' @return A \code{babylon_mesh} (surface only) or a list of meshes
 #'   (surface + vectors when \code{displace} is used).
@@ -542,7 +550,8 @@ displacement_heatmap3d <- function(
   signed = FALSE
 ) {
   # -- Resolve signed mode --
-  signed_modes <- c("normal", "radial", "longitudinal", "circumferential")
+  signed_modes <- c("normal", "radial", "longitudinal", "circumferential",
+                     "max_principal", "min_principal")
   if (isTRUE(signed)) {
     signed_mode <- "normal"
   } else if (is.character(signed)) {
@@ -579,6 +588,8 @@ displacement_heatmap3d <- function(
   all_magnitudes <- numeric(0)
   signed_normals <- vector("list", n_phases)
   all_signed <- numeric(0)
+  proj_dirs_per_phase <- vector("list", n_phases)
+  is_principal <- !is.null(signed_mode) && signed_mode %in% c("max_principal", "min_principal")
 
   for (i in seq_len(n_phases)) {
     ref_v <- as.numeric(refs[[i]]$vertices)
@@ -595,13 +606,24 @@ displacement_heatmap3d <- function(
       disp_mat <- matrix(disp, ncol = 3L, byrow = TRUE)
       verts_mat <- matrix(ref_v, ncol = 3L, byrow = TRUE)
 
-      if (signed_mode == "normal") {
+      if (is_principal) {
+        # Principal strain from Green-Lagrange tensor
+        tgt_mat <- matrix(tgt_v, ncol = 3L, byrow = TRUE)
+        face_idx <- matrix(as.integer(refs[[i]]$indices) + 1L, nrow = 3L)
+        signed_proj <- compute_principal_strains(
+          verts_mat, tgt_mat, face_idx, signed_mode
+        )
+        proj_dirs_per_phase[[i]] <- NULL
+      } else if (signed_mode == "normal") {
         proj_dirs <- vertex_normals_from_mesh(refs[[i]])
+        signed_proj <- rowSums(disp_mat * proj_dirs)
+        proj_dirs_per_phase[[i]] <- proj_dirs
       } else {
         proj_dirs <- compute_projection_dirs(verts_mat, signed_mode)
+        signed_proj <- rowSums(disp_mat * proj_dirs)
+        proj_dirs_per_phase[[i]] <- proj_dirs
       }
 
-      signed_proj <- rowSums(disp_mat * proj_dirs)
       all_signed <- c(all_signed, signed_proj)
 
       # Encode in normal channel as (s, 0, 0) per vertex
@@ -666,7 +688,13 @@ displacement_heatmap3d <- function(
   }
 
   # Legend metadata
-  label <- if (is_signed) paste0("Displacement (", signed_mode, ")") else "Displacement"
+  label <- if (is_principal) {
+    paste0("Strain (", sub("_", " ", signed_mode), ")")
+  } else if (is_signed) {
+    paste0("Displacement (", signed_mode, ")")
+  } else {
+    "Displacement"
+  }
   seq_mesh$heatmap_legend <- list(
     title = label,
     colorramp = unname(normalized_ramp),
@@ -694,7 +722,18 @@ displacement_heatmap3d <- function(
     for (phase_i in seq_len(n_phases)) {
       ref_v <- as.numeric(refs[[phase_i]]$vertices)
       disp_v <- displacements[[phase_i]]
-      displaced <- ref_v + disp_v * displace_scale
+
+      # For directional signed modes, project vectors onto the
+      # visualized direction so length matches heatmap color.
+      phase_proj <- proj_dirs_per_phase[[phase_i]]
+      if (is_signed && !is.null(phase_proj)) {
+        disp_mat <- matrix(disp_v, ncol = 3L, byrow = TRUE)
+        proj_scalar <- rowSums(disp_mat * phase_proj)
+        projected_disp <- as.numeric(t(phase_proj * proj_scalar))
+        displaced <- ref_v + projected_disp * displace_scale
+      } else {
+        displaced <- ref_v + disp_v * displace_scale
+      }
 
       # Per-vertex scalar
       if (is_signed && length(signed_normals[[phase_i]])) {
@@ -824,6 +863,111 @@ compute_projection_dirs <- function(verts_mat, mode) {
   }
 
   stop(sprintf("Unknown projection mode '%s'.", mode), call. = FALSE)
+}
+
+
+#' Compute per-vertex principal strains from surface deformation
+#'
+#' For each triangle, computes the 2D deformation gradient F in the local
+#' tangent plane, then the Green-Lagrange strain tensor E = 0.5*(F^T F - I).
+#' The eigenvalues of E are the principal strains.  Per-face values are
+#' mapped to vertices via area-weighted averaging.
+#'
+#' @param ref_verts An \code{n x 3} matrix of reference vertex positions.
+#' @param tgt_verts An \code{n x 3} matrix of deformed vertex positions.
+#' @param face_indices A 3-row matrix of 1-based face indices (as from
+#'   \code{matrix(indices + 1L, nrow = 3L)}).
+#' @param mode One of \code{"max_principal"} or \code{"min_principal"}.
+#'
+#' @return A numeric vector of length \code{n} with per-vertex strain values.
+#'
+#' @keywords internal
+compute_principal_strains <- function(ref_verts, tgt_verts, face_indices, mode) {
+  n_verts <- nrow(ref_verts)
+  n_faces <- ncol(face_indices)
+
+  face_vals <- numeric(n_faces)
+  face_areas <- numeric(n_faces)
+
+  for (fi in seq_len(n_faces)) {
+    i0 <- face_indices[1L, fi]
+    i1 <- face_indices[2L, fi]
+    i2 <- face_indices[3L, fi]
+
+    # Reference edges
+    e1_ref <- ref_verts[i1, ] - ref_verts[i0, ]
+    e2_ref <- ref_verts[i2, ] - ref_verts[i0, ]
+
+    # Deformed edges
+    e1_def <- tgt_verts[i1, ] - tgt_verts[i0, ]
+    e2_def <- tgt_verts[i2, ] - tgt_verts[i0, ]
+
+    # Local 2D basis from reference triangle (Gram-Schmidt)
+    t1 <- e1_ref
+    t1_len <- sqrt(sum(t1^2))
+    if (t1_len < 1e-15) next
+    t1 <- t1 / t1_len
+
+    t2 <- e2_ref - sum(e2_ref * t1) * t1
+    t2_len <- sqrt(sum(t2^2))
+    if (t2_len < 1e-15) next
+    t2 <- t2 / t2_len
+
+    # Triangle area for weighting
+    cr <- cross_product3d(e1_ref, e2_ref)
+    face_areas[fi] <- 0.5 * sqrt(sum(cr^2))
+
+    # Project edges into local 2D coordinates
+    R_mat <- matrix(c(
+      sum(e1_ref * t1), sum(e1_ref * t2),
+      sum(e2_ref * t1), sum(e2_ref * t2)
+    ), nrow = 2L, ncol = 2L)
+
+    D_mat <- matrix(c(
+      sum(e1_def * t1), sum(e1_def * t2),
+      sum(e2_def * t1), sum(e2_def * t2)
+    ), nrow = 2L, ncol = 2L)
+
+    # Deformation gradient F = D %*% R^{-1}
+    det_R <- R_mat[1, 1] * R_mat[2, 2] - R_mat[1, 2] * R_mat[2, 1]
+    if (abs(det_R) < 1e-15) next
+    R_inv <- matrix(c(
+      R_mat[2, 2], -R_mat[2, 1],
+      -R_mat[1, 2], R_mat[1, 1]
+    ), nrow = 2L, ncol = 2L) / det_R
+
+    F_mat <- D_mat %*% R_inv
+
+    # Green-Lagrange strain: E = 0.5 * (F^T F - I)
+    E_mat <- 0.5 * (crossprod(F_mat) - diag(2L))
+
+    # Eigenvalues of 2x2 symmetric matrix
+    eigvals <- eigen(E_mat, symmetric = TRUE, only.values = TRUE)$values
+    # eigen() returns descending: eigvals[1] = max, eigvals[2] = min
+    if (mode == "max_principal") {
+      face_vals[fi] <- eigvals[1]
+    } else {
+      face_vals[fi] <- eigvals[2]
+    }
+  }
+
+  # Area-weighted average to vertices
+  vert_vals <- numeric(n_verts)
+  vert_weights <- numeric(n_verts)
+
+  for (fi in seq_len(n_faces)) {
+    w <- face_areas[fi]
+    if (w < 1e-15) next
+    for (vi in face_indices[, fi]) {
+      vert_vals[vi] <- vert_vals[vi] + face_vals[fi] * w
+      vert_weights[vi] <- vert_weights[vi] + w
+    }
+  }
+
+  mask <- vert_weights > 1e-15
+  vert_vals[mask] <- vert_vals[mask] / vert_weights[mask]
+
+  vert_vals
 }
 
 
