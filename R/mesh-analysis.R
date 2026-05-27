@@ -485,6 +485,157 @@ normalize_displace_scale <- function(x) {
 }
 
 
+# -- AHA 17-segment boundary overlay -----------------------------------
+
+
+#' AHA 17-segment boundary overlay for structured LV meshes
+#'
+#' Draws the boundaries of the AHA 17-segment model as animated wireframe
+#' lines on a structured left-ventricle mesh.
+#'
+#' The segment assignment assumes a structured grid with \code{n_long}
+#' longitudinal rings and \code{n_circ} circumferential vertices per ring,
+#' ordered base-to-apex:
+#' \itemize{
+#'   \item Rings 0--6 (basal): AHA segments 1--6, \code{n_circ / 6} quads each
+#'   \item Rings 7--13 (mid): AHA segments 7--12
+#'   \item Rings 14--16 (apical): AHA segments 13--16, \code{n_circ / 4} quads each
+#'   \item Rings 17+ (apex cap): AHA segment 17
+#' }
+#'
+#' @param meshes A list of \code{babylon_mesh} objects (one per phase),
+#'   all sharing the same \code{n_long x n_circ} structured topology.
+#'   Used to extract per-phase vertex positions for animation.
+#' @param n_long Number of longitudinal rings (default 21).
+#' @param n_circ Number of circumferential vertices per ring (default 24).
+#' @param color Line color (default white).
+#' @param alpha Line opacity (default 1).
+#' @param name Optional name for the generated mesh object.
+#'
+#' @return A \code{babylon_mesh} with morph targets that animates in sync
+#'   with other morph-sequence objects.  Add it to a scene alongside
+#'   heatmap or surface meshes.
+#'
+#' @export
+aha_segments3d <- function(
+  meshes,
+  n_long = 21L,
+  n_circ = 24L,
+  color = "#ffffff",
+  alpha = 1,
+  name = NULL
+) {
+  n_long <- as.integer(n_long)
+  n_circ <- as.integer(n_circ)
+  n_rings <- n_long - 1L  # number of quad rings
+
+  if (length(meshes) < 2L) {
+    stop("`meshes` must have at least 2 phases.", call. = FALSE)
+  }
+
+  # -- AHA segment assignment per quad element --
+  aha_segment <- function(ring, circ) {
+    if (ring < 7L) {
+      1L + circ %/% (n_circ %/% 6L)
+    } else if (ring < 14L) {
+      7L + circ %/% (n_circ %/% 6L)
+    } else if (ring < 17L) {
+      13L + circ %/% (n_circ %/% 4L)
+    } else {
+      17L
+    }
+  }
+
+  # -- Find boundary edges --
+  # Each edge is a pair of vertex indices (0-based)
+  boundary_edges <- list()
+
+  for (i in seq_len(n_rings) - 1L) {
+    for (j in seq_len(n_circ) - 1L) {
+      seg <- aha_segment(i, j)
+
+      # Circumferential neighbor (right)
+      j_next <- (j + 1L) %% n_circ
+      seg_right <- aha_segment(i, j_next)
+      if (seg != seg_right) {
+        v0 <- i * n_circ + j_next
+        v1 <- (i + 1L) * n_circ + j_next
+        boundary_edges[[length(boundary_edges) + 1L]] <- c(v0, v1)
+      }
+
+      # Longitudinal neighbor (below)
+      if (i < n_rings - 1L) {
+        seg_below <- aha_segment(i + 1L, j)
+        if (seg != seg_below) {
+          v0 <- (i + 1L) * n_circ + j
+          v1 <- (i + 1L) * n_circ + j_next
+          boundary_edges[[length(boundary_edges) + 1L]] <- c(v0, v1)
+        }
+      }
+    }
+  }
+
+  n_edges <- length(boundary_edges)
+  if (n_edges == 0L) {
+    stop("No AHA segment boundaries found for the given grid dimensions.", call. = FALSE)
+  }
+
+  edge_mat <- do.call(rbind, boundary_edges)  # n_edges x 2, 0-based
+
+  # -- Build per-phase wireframe meshes from boundary edges --
+  # Each edge becomes a degenerate triangle [2i, 2i+1, 2i] so wireframe
+  # rendering draws a line.
+  seg_indices <- integer(n_edges * 3L)
+  for (ei in seq_len(n_edges)) {
+    base <- (ei - 1L) * 3L
+    idx0 <- (ei - 1L) * 2L
+    seg_indices[base + 1L] <- idx0
+    seg_indices[base + 2L] <- idx0 + 1L
+    seg_indices[base + 3L] <- idx0
+  }
+
+  phase_meshes <- vector("list", length(meshes))
+
+  for (pi in seq_along(meshes)) {
+    all_verts <- as.numeric(meshes[[pi]]$vertices)
+
+    # Extract boundary edge vertices: interleave start, end
+    seg_verts <- numeric(n_edges * 6L)
+    for (ei in seq_len(n_edges)) {
+      v0 <- edge_mat[ei, 1L]  # 0-based
+      v1 <- edge_mat[ei, 2L]
+      si <- (ei - 1L) * 6L
+      seg_verts[si + 1L] <- all_verts[v0 * 3L + 1L]
+      seg_verts[si + 2L] <- all_verts[v0 * 3L + 2L]
+      seg_verts[si + 3L] <- all_verts[v0 * 3L + 3L]
+      seg_verts[si + 4L] <- all_verts[v1 * 3L + 1L]
+      seg_verts[si + 5L] <- all_verts[v1 * 3L + 2L]
+      seg_verts[si + 6L] <- all_verts[v1 * 3L + 3L]
+    }
+
+    phase_meshes[[pi]] <- structure(
+      list(
+        type = "mesh3d",
+        name = paste0(name %||% "aha-segments", "-phase-", pi),
+        vertices = seg_verts,
+        indices = as.integer(seg_indices)
+      ),
+      class = c("babylon_mesh", "list")
+    )
+  }
+
+  seq_mesh <- morph_sequence3d(
+    phase_meshes,
+    name = name %||% "aha-segments"
+  )
+  seq_mesh$wireframe <- TRUE
+  seq_mesh$color <- color
+  seq_mesh$alpha <- alpha
+
+  seq_mesh
+}
+
+
 # -- displacement_heatmap3d ------------------------------------------
 
 

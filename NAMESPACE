@@ -1,3 +1,4 @@
+export(aha_segments3d)
 export(as_babylon_light)
 export(as_babylon_mesh)
 export(as_babylon_points)
