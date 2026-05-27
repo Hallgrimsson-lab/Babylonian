@@ -528,6 +528,10 @@ normalize_displace_scale <- function(x) {
 #'       from the Green-Lagrange strain tensor.  Positive = stretching.}
 #'     \item{\code{"min_principal"}}{Minimum principal strain (epsilon_2).
 #'       Negative = compression.}
+#'     \item{\code{"areal"}}{Areal strain: fractional surface area change
+#'       per triangle (\code{det(F) - 1}).  Positive = local expansion,
+#'       negative = local contraction.  Vectors point along mesh normals
+#'       scaled by the areal strain value.}
 #'   }
 #'
 #'   When \code{displace} is enabled and a directional signed mode is active,
@@ -551,7 +555,7 @@ displacement_heatmap3d <- function(
 ) {
   # -- Resolve signed mode --
   signed_modes <- c("normal", "radial", "longitudinal", "circumferential",
-                     "max_principal", "min_principal")
+                     "max_principal", "min_principal", "areal")
   if (isTRUE(signed)) {
     signed_mode <- "normal"
   } else if (is.character(signed)) {
@@ -589,7 +593,7 @@ displacement_heatmap3d <- function(
   signed_normals <- vector("list", n_phases)
   all_signed <- numeric(0)
   proj_dirs_per_phase <- vector("list", n_phases)
-  is_principal <- !is.null(signed_mode) && signed_mode %in% c("max_principal", "min_principal")
+  is_principal <- !is.null(signed_mode) && signed_mode %in% c("max_principal", "min_principal", "areal")
 
   for (i in seq_len(n_phases)) {
     ref_v <- as.numeric(refs[[i]]$vertices)
@@ -607,13 +611,18 @@ displacement_heatmap3d <- function(
       verts_mat <- matrix(ref_v, ncol = 3L, byrow = TRUE)
 
       if (is_principal) {
-        # Principal strain from Green-Lagrange tensor
+        # Principal / areal strain from Green-Lagrange tensor
         tgt_mat <- matrix(tgt_v, ncol = 3L, byrow = TRUE)
         face_idx <- matrix(as.integer(refs[[i]]$indices) + 1L, nrow = 3L)
         signed_proj <- compute_principal_strains(
           verts_mat, tgt_mat, face_idx, signed_mode
         )
-        proj_dirs_per_phase[i] <- list(NULL)
+        if (signed_mode == "areal") {
+          # Vectors along mesh normals, scaled by areal strain
+          proj_dirs_per_phase[[i]] <- vertex_normals_from_mesh(refs[[i]])
+        } else {
+          proj_dirs_per_phase[i] <- list(NULL)
+        }
       } else if (signed_mode == "normal") {
         proj_dirs <- vertex_normals_from_mesh(refs[[i]])
         signed_proj <- rowSums(disp_mat * proj_dirs)
@@ -688,7 +697,9 @@ displacement_heatmap3d <- function(
   }
 
   # Legend metadata
-  label <- if (is_principal) {
+  label <- if (!is.null(signed_mode) && signed_mode == "areal") {
+    "Areal strain"
+  } else if (is_principal) {
     paste0("Strain (", sub("_", " ", signed_mode), ")")
   } else if (is_signed) {
     paste0("Displacement (", signed_mode, ")")
@@ -727,9 +738,16 @@ displacement_heatmap3d <- function(
       # visualized direction so length matches heatmap color.
       phase_proj <- proj_dirs_per_phase[[phase_i]]
       if (is_signed && !is.null(phase_proj)) {
-        disp_mat <- matrix(disp_v, ncol = 3L, byrow = TRUE)
-        proj_scalar <- rowSums(disp_mat * phase_proj)
-        projected_disp <- as.numeric(t(phase_proj * proj_scalar))
+        if (is_principal) {
+          # Strain modes: scale normals by the strain scalar directly
+          strain_scalar <- signed_normals[[phase_i]][seq(1, n_verts_flat, 3)]
+          projected_disp <- as.numeric(t(phase_proj * strain_scalar))
+        } else {
+          # Displacement modes: project displacement onto direction
+          disp_mat <- matrix(disp_v, ncol = 3L, byrow = TRUE)
+          proj_scalar <- rowSums(disp_mat * phase_proj)
+          projected_disp <- as.numeric(t(phase_proj * proj_scalar))
+        }
         displaced <- ref_v + projected_disp * displace_scale
       } else {
         displaced <- ref_v + disp_v * displace_scale
@@ -877,7 +895,8 @@ compute_projection_dirs <- function(verts_mat, mode) {
 #' @param tgt_verts An \code{n x 3} matrix of deformed vertex positions.
 #' @param face_indices A 3-row matrix of 1-based face indices (as from
 #'   \code{matrix(indices + 1L, nrow = 3L)}).
-#' @param mode One of \code{"max_principal"} or \code{"min_principal"}.
+#' @param mode One of \code{"max_principal"}, \code{"min_principal"}, or
+#'   \code{"areal"}.
 #'
 #' @return A numeric vector of length \code{n} with per-vertex strain values.
 #'
@@ -931,6 +950,7 @@ compute_principal_strains <- function(ref_verts, tgt_verts, face_indices, mode) 
     # Deformation gradient F = D %*% R^{-1}
     det_R <- R_mat[1, 1] * R_mat[2, 2] - R_mat[1, 2] * R_mat[2, 1]
     if (abs(det_R) < 1e-15) next
+    det_R_def <- D_mat[1, 1] * D_mat[2, 2] - D_mat[1, 2] * D_mat[2, 1]
     R_inv <- matrix(c(
       R_mat[2, 2], -R_mat[2, 1],
       -R_mat[1, 2], R_mat[1, 1]
@@ -941,13 +961,18 @@ compute_principal_strains <- function(ref_verts, tgt_verts, face_indices, mode) 
     # Green-Lagrange strain: E = 0.5 * (F^T F - I)
     E_mat <- 0.5 * (crossprod(F_mat) - diag(2L))
 
-    # Eigenvalues of 2x2 symmetric matrix
-    eigvals <- eigen(E_mat, symmetric = TRUE, only.values = TRUE)$values
-    # eigen() returns descending: eigvals[1] = max, eigvals[2] = min
-    if (mode == "max_principal") {
-      face_vals[fi] <- eigvals[1]
+    if (mode == "areal") {
+      # Areal strain: det(F) - 1 (fractional area change)
+      face_vals[fi] <- det_R_def / det_R - 1
     } else {
-      face_vals[fi] <- eigvals[2]
+      # Eigenvalues of 2x2 symmetric matrix
+      eigvals <- eigen(E_mat, symmetric = TRUE, only.values = TRUE)$values
+      # eigen() returns descending: eigvals[1] = max, eigvals[2] = min
+      if (mode == "max_principal") {
+        face_vals[fi] <- eigvals[1]
+      } else {
+        face_vals[fi] <- eigvals[2]
+      }
     }
   }
 

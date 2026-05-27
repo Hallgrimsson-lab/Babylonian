@@ -3583,6 +3583,7 @@ def _compute_principal_strains(
         det_R = R_mat[0, 0] * R_mat[1, 1] - R_mat[0, 1] * R_mat[1, 0]
         if abs(det_R) < 1e-15:
             continue
+        det_D = D_mat[0, 0] * D_mat[1, 1] - D_mat[0, 1] * D_mat[1, 0]
         R_inv = np.array([
             [R_mat[1, 1], -R_mat[0, 1]],
             [-R_mat[1, 0], R_mat[0, 0]],
@@ -3590,16 +3591,20 @@ def _compute_principal_strains(
 
         F = D_mat @ R_inv
 
-        # Green-Lagrange strain: E = 0.5 * (F^T F - I)
-        E = 0.5 * (F.T @ F - np.eye(2))
-
-        # Eigenvalues of 2x2 symmetric matrix
-        eigvals = np.linalg.eigvalsh(E)
-        # eigvalsh returns ascending: eigvals[0] = min, eigvals[1] = max
-        if mode == "max_principal":
-            face_vals[fi] = eigvals[1]
+        if mode == "areal":
+            # Areal strain: det(F) - 1 (fractional area change)
+            face_vals[fi] = det_D / det_R - 1
         else:
-            face_vals[fi] = eigvals[0]
+            # Green-Lagrange strain: E = 0.5 * (F^T F - I)
+            E = 0.5 * (F.T @ F - np.eye(2))
+
+            # Eigenvalues of 2x2 symmetric matrix
+            eigvals = np.linalg.eigvalsh(E)
+            # eigvalsh returns ascending: eigvals[0] = min, eigvals[1] = max
+            if mode == "max_principal":
+                face_vals[fi] = eigvals[1]
+            else:
+                face_vals[fi] = eigvals[0]
 
     # Area-weighted average to vertices
     vert_vals = np.zeros(n_verts, dtype=np.float64)
@@ -3621,7 +3626,7 @@ def _compute_principal_strains(
 
 _SIGNED_MODES = frozenset({
     "normal", "radial", "longitudinal", "circumferential",
-    "max_principal", "min_principal",
+    "max_principal", "min_principal", "areal",
 })
 
 
@@ -3685,6 +3690,9 @@ def displacement_heatmap3d(
           Green-Lagrange strain tensor.  Positive = stretching.
         - ``"min_principal"``: minimum principal strain (epsilon_2).
           Negative = compression.
+        - ``"areal"``: areal strain (``det(F) - 1``), the fractional surface
+          area change per triangle.  Positive = local expansion, negative =
+          local contraction.  Vectors point along mesh normals.
 
         For signed modes, negative = inward/shortening (blue by default),
         positive = outward/lengthening (red), zero = center of the ramp
@@ -3735,7 +3743,7 @@ def displacement_heatmap3d(
     all_signed: list[float] = []
     # Per-phase projection directions (for vector overlay projection)
     proj_dirs_per_phase: list["np.ndarray | None"] = []
-    is_principal = signed_mode in ("max_principal", "min_principal")
+    is_principal = signed_mode in ("max_principal", "min_principal", "areal")
 
     for ref, tgt in zip(refs, tgts):
         ref_v = np.array(ref["vertices"], dtype=np.float64)
@@ -3769,7 +3777,12 @@ def displacement_heatmap3d(
                 signed_proj = _compute_principal_strains(
                     verts_3d, tgt_3d, faces_list, signed_mode
                 )
-                proj_dirs_per_phase.append(None)  # no direction for principal
+                if signed_mode == "areal":
+                    # Vectors along mesh normals, scaled by areal strain
+                    vnormals = _compute_vertex_normals(ref_v.tolist(), faces_list)
+                    proj_dirs_per_phase.append(vnormals)
+                else:
+                    proj_dirs_per_phase.append(None)  # no direction for principal
             elif signed_mode == "normal":
                 # Project onto outward-facing surface normals
                 faces_raw = ref.get("indices") or ref.get("faces")
@@ -3866,7 +3879,8 @@ def displacement_heatmap3d(
     # Attach limit metadata for legend/diagnostics
     seq_mesh["heatmap_legend"] = {
         "title": (
-            "Strain (max principal)" if signed_mode == "max_principal"
+            "Areal strain" if signed_mode == "areal"
+            else "Strain (max principal)" if signed_mode == "max_principal"
             else "Strain (min principal)" if signed_mode == "min_principal"
             else f"Displacement ({signed_mode})" if signed_mode
             else "Displacement"
@@ -3913,9 +3927,15 @@ def displacement_heatmap3d(
             # visualized direction so length matches heatmap color.
             phase_proj = proj_dirs_per_phase[phase_i] if phase_i < len(proj_dirs_per_phase) else None
             if signed_mode and phase_proj is not None:
-                disp_3d = disp_v.reshape(-1, 3)
-                proj_scalar = np.sum(disp_3d * phase_proj, axis=1, keepdims=True)
-                projected_disp = (phase_proj * proj_scalar).ravel()
+                if is_principal:
+                    # Strain modes: scale directions by strain scalar
+                    strain_scalar = np.array(signed_normals[phase_i], dtype=np.float64)[0::3]
+                    projected_disp = (phase_proj * strain_scalar[:, np.newaxis]).ravel()
+                else:
+                    # Displacement modes: project displacement onto direction
+                    disp_3d = disp_v.reshape(-1, 3)
+                    proj_scalar = np.sum(disp_3d * phase_proj, axis=1, keepdims=True)
+                    projected_disp = (phase_proj * proj_scalar).ravel()
                 displaced = ref_v + projected_disp * displace_scale
             else:
                 displaced = ref_v + disp_v * displace_scale
