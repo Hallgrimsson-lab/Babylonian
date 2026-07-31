@@ -4,16 +4,28 @@
 \alias{as_babylon_points}
 \title{Convert a 3-column matrix into a Babylonian point-cloud specification}
 \usage{
-as_babylon_points(x, color = "black", size = 0.02, alpha = 1)
+as_babylon_points(
+  x,
+  color = "black",
+  size = NULL,
+  alpha = 1,
+  size_mode = c("world", "relative")
+)
 }
 \arguments{
 \item{x}{A numeric matrix with three columns.}
 
 \item{color}{Point color, or a vector of colors with one entry per row.}
 
-\item{size}{Billboard point size relative to scene radius.}
+\item{size}{Billboard point size. Interpreted according to `size_mode`.
+`NULL` (default) auto-sizes from the scene bounds.}
 
 \item{alpha}{Point opacity.}
+
+\item{size_mode}{How `size` is interpreted. `"world"` (default) treats it as
+an absolute length in scene units, so points stay a fixed size no matter
+how many are plotted. `"relative"` treats it as a fraction of the point
+cloud's own radius (the pre-0.2 behaviour).}
 }
 \description{
 Convert a 3-column matrix into a Babylonian point-cloud specification

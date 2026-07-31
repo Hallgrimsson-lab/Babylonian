@@ -8,10 +8,11 @@ spheres3d(
   x,
   y = NULL,
   z = NULL,
-  radius = 0.03,
+  radius = NULL,
   color = "gray40",
   alpha = 1,
   specularity = "black",
+  size_mode = c("world", "relative"),
   add = TRUE,
   axes = TRUE,
   nticks = 5
@@ -20,15 +21,21 @@ spheres3d(
 \arguments{
 \item{x, y, z}{Point coordinates.}
 
-\item{radius}{Sphere radius relative to scene radius. Babylonian applies a
-small compatibility factor internally so values feel closer to
-`rgl::spheres3d()`.}
+\item{radius}{Sphere radius. Interpreted according to `size_mode`. `NULL`
+(default) auto-sizes from the scene bounds.}
 
 \item{color}{Sphere color, or a vector of colors with one entry per point.}
 
 \item{alpha}{Sphere opacity.}
 
 \item{specularity}{Optional sphere specularity.}
+
+\item{size_mode}{How `radius` is interpreted. `"world"` (default) treats it
+as an absolute radius in scene units, so spheres keep a fixed size whether
+you plot one point or hundreds, and whether they are tightly clustered or
+spread apart. `"relative"` treats it as a fraction of the point cloud's own
+radius and applies a small `rgl::spheres3d()` compatibility factor (the
+pre-0.2 behaviour).}
 
 \item{add}{Whether to add the object to the current Babylonian scene. Use
 `add = FALSE` to start a fresh scene.}

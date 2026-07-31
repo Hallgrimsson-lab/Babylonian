@@ -78,7 +78,11 @@ meshDist <- function(
         points = unname(segment_points),
         color = meshdist_data$colors,
         alpha = 1,
-        width = 1
+        # NULL keeps these as thin screen-space lines. Under `size_mode`
+        # "world" an explicit width would be read as a tube radius in scene
+        # units, which would render displacement vectors as fat tubes.
+        width = NULL,
+        size_mode = "world"
       ),
       class = c("babylon_segments", "list")
     )

@@ -363,12 +363,67 @@ testthat::test_that("lines3d creates connected line primitives", {
   testthat::expect_equal(nrow(widget$x$objects[[1]]$points), 3L)
 })
 
-testthat::test_that("spheres3d applies rgl-compatible radius scaling", {
+testthat::test_that("spheres3d treats radius as world units by default", {
   widget <- spheres3d(0, 0, 0, radius = 0.12, add = FALSE, axes = FALSE)
 
   testthat::expect_s3_class(widget, "htmlwidget")
   testthat::expect_identical(widget$x$objects[[1]]$type, "spheres3d")
+  testthat::expect_identical(widget$x$objects[[1]]$size_mode, "world")
+  testthat::expect_equal(widget$x$objects[[1]]$radius, 0.12)
+})
+
+testthat::test_that("spheres3d applies rgl-compatible radius scaling in relative mode", {
+  widget <- spheres3d(
+    0, 0, 0,
+    radius = 0.12,
+    size_mode = "relative",
+    add = FALSE,
+    axes = FALSE
+  )
+
+  testthat::expect_identical(widget$x$objects[[1]]$size_mode, "relative")
   testthat::expect_equal(widget$x$objects[[1]]$radius, 0.01)
+})
+
+testthat::test_that("world-unit sizes do not depend on point count or spread", {
+  one <- spheres3d(
+    matrix(c(10, 20, 30), ncol = 3),
+    radius = 0.5, add = FALSE, axes = FALSE
+  )
+  many <- spheres3d(
+    matrix(c(0, 0, 0, 10, 0, 0, 0, 10, 0), ncol = 3, byrow = TRUE),
+    radius = 0.5, add = FALSE, axes = FALSE
+  )
+  tight <- spheres3d(
+    matrix(c(0, 0, 0, 0.01, 0, 0), ncol = 3, byrow = TRUE),
+    radius = 0.5, add = FALSE, axes = FALSE
+  )
+
+  testthat::expect_equal(one$x$objects[[1]]$radius, 0.5)
+  testthat::expect_equal(many$x$objects[[1]]$radius, 0.5)
+  testthat::expect_equal(tight$x$objects[[1]]$radius, 0.5)
+})
+
+testthat::test_that("omitted sizes defer to the renderer for auto-sizing", {
+  widget <- spheres3d(0, 0, 0, add = FALSE, axes = FALSE)
+  lines <- lines3d(
+    matrix(c(0, 0, 0, 1, 1, 1), ncol = 3, byrow = TRUE),
+    add = FALSE, axes = FALSE
+  )
+
+  testthat::expect_null(widget$x$objects[[1]]$radius)
+  testthat::expect_identical(widget$x$objects[[1]]$size_mode, "world")
+  testthat::expect_null(lines$x$objects[[1]]$width)
+})
+
+testthat::test_that("size_mode and element sizes are validated", {
+  testthat::expect_error(
+    spheres3d(0, 0, 0, size_mode = "bogus", add = FALSE, axes = FALSE)
+  )
+  testthat::expect_error(
+    spheres3d(0, 0, 0, radius = -1, add = FALSE, axes = FALSE),
+    "positive number"
+  )
 })
 
 testthat::test_that("text3d creates projected text primitives", {

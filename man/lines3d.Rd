@@ -10,7 +10,8 @@ lines3d(
   z = NULL,
   color = "black",
   alpha = 1,
-  width = 1,
+  width = NULL,
+  size_mode = c("world", "relative"),
   add = TRUE,
   axes = TRUE,
   nticks = 5
@@ -23,7 +24,13 @@ lines3d(
 
 \item{alpha}{Reserved for future transparency support.}
 
-\item{width}{Relative line width hint.}
+\item{width}{Line thickness. `NULL` (default) draws a thin screen-space line.
+A number draws a tube, interpreted according to `size_mode`.}
+
+\item{size_mode}{How `width` is interpreted. `"world"` (default) treats it as
+an absolute tube radius in scene units, so thickness no longer depends on
+the length of the line. `"relative"` restores the pre-0.2 behaviour, where
+`width > 1` scales against the scene radius.}
 
 \item{add}{Whether to add the object to the current Babylonian scene. Use
 `add = FALSE` to start a fresh scene.}

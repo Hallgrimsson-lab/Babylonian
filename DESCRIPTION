@@ -7,6 +7,7 @@ Author: J. David Aponte
 Maintainer: J. David Aponte <jose.aponte@ucalgary.ca>
 Description: Provides an R interface to the BabylonJS 3D visualization library.
 License: MIT
+Encoding: UTF-8
 Imports:
     htmltools,
     htmlwidgets,

@@ -10,8 +10,9 @@
   axes = TRUE,
   nticks = 5,
   color = "black",
-  size = 0.02,
+  size = NULL,
   alpha = 1,
+  size_mode = c("world", "relative"),
   ...
 )
 }
@@ -28,9 +29,14 @@ bounding box.}
 
 \item{color}{Point color, or a vector of colors with one entry per row.}
 
-\item{size}{Billboard point size relative to scene radius.}
+\item{size}{Billboard point size. Interpreted according to `size_mode`.
+`NULL` (default) auto-sizes from the scene bounds.}
 
 \item{alpha}{Point opacity.}
+
+\item{size_mode}{How `size` is interpreted. `"world"` (default) treats it as
+an absolute length in scene units; `"relative"` as a fraction of the point
+cloud's own radius.}
 
 \item{...}{Reserved for future `rgl`-style parameters.}
 }

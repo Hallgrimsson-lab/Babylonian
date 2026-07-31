@@ -9,8 +9,9 @@ points3d(
   y = NULL,
   z = NULL,
   color = "black",
-  size = 0.02,
+  size = NULL,
   alpha = 1,
+  size_mode = c("world", "relative"),
   add = TRUE,
   axes = TRUE,
   nticks = 5
@@ -21,9 +22,15 @@ points3d(
 
 \item{color}{Point color, or a vector of colors with one entry per point.}
 
-\item{size}{Billboard point size relative to scene radius.}
+\item{size}{Billboard point size. Interpreted according to `size_mode`.
+`NULL` (default) auto-sizes from the scene bounds.}
 
 \item{alpha}{Point opacity.}
+
+\item{size_mode}{How `size` is interpreted. `"world"` (default) treats it as
+an absolute length in scene units, so a single point renders at the same
+size as one point among hundreds. `"relative"` treats it as a fraction of
+the point cloud's own radius (the pre-0.2 behaviour).}
 
 \item{add}{Whether to add the object to the current Babylonian scene. Use
 `add = FALSE` to start a fresh scene.}

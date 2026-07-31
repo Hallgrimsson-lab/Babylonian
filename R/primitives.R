@@ -27,8 +27,12 @@ plot3d.default <- function(x, add = FALSE, ...) {
 #'   bounding box.
 #' @param nticks Approximate number of tick marks per axis when `axes = TRUE`.
 #' @param color Point color, or a vector of colors with one entry per row.
-#' @param size Billboard point size relative to scene radius.
+#' @param size Billboard point size. Interpreted according to `size_mode`.
+#'   `NULL` (default) auto-sizes from the scene bounds.
 #' @param alpha Point opacity.
+#' @param size_mode How `size` is interpreted. `"world"` (default) treats it as
+#'   an absolute length in scene units; `"relative"` as a fraction of the point
+#'   cloud's own radius.
 #' @param ... Reserved for future `rgl`-style parameters.
 #'
 #' @export
@@ -38,11 +42,18 @@ plot3d.matrix <- function(
   axes = TRUE,
   nticks = 5,
   color = "black",
-  size = 0.02,
+  size = NULL,
   alpha = 1,
+  size_mode = c("world", "relative"),
   ...
 ) {
-  points <- as_babylon_points(x, color = color, size = size, alpha = alpha)
+  points <- as_babylon_points(
+    x,
+    color = color,
+    size = size,
+    alpha = alpha,
+    size_mode = size_mode
+  )
   append_current_scene(points, add = add, axes = axes, nticks = nticks)
 }
 
@@ -129,15 +140,55 @@ plot.babylon_asset <- function(x, add = FALSE, axes = TRUE, nticks = 5, ...) {
   plot3d.babylon_asset(x, add = add, axes = axes, nticks = nticks, ...)
 }
 
+#' @export
+plot3d.babylon_image_stack <- function(x, add = FALSE, axes = TRUE, nticks = 5, ...) {
+  append_current_scene(x, add = add, axes = axes, nticks = nticks)
+}
+
+# Element sizing ------------------------------------------------------------
+# `size_mode = "world"` (the default) treats radius/size/width as absolute
+# lengths in scene units, so elements keep a fixed size regardless of how many
+# points are plotted or how tightly they cluster.
+#
+# `size_mode = "relative"` restores the legacy behaviour, where the value is a
+# fraction of the plotted point cloud's own radius. That is what made spheres
+# shrink as points bunched together, and made a single point collapse to a
+# hardcoded fallback scale.
+normalize_size_mode <- function(size_mode) {
+  match.arg(size_mode, c("world", "relative"))
+}
+
+# Sizes are optional: `NULL` means "auto", resolved in the browser against the
+# whole scene's bounds rather than the individual primitive's point spread.
+normalize_element_size <- function(value, arg) {
+  if (is.null(value)) {
+    return(NULL)
+  }
+
+  value <- as.numeric(value[[1]])
+  if (!is.finite(value) || value <= 0) {
+    stop("`", arg, "` must be a single positive number, or NULL to auto-size.", call. = FALSE)
+  }
+
+  value
+}
+
 #' Convert a 3-column matrix into a Babylonian point-cloud specification
 #'
 #' @param x A numeric matrix with three columns.
 #' @param color Point color, or a vector of colors with one entry per row.
-#' @param size Billboard point size relative to scene radius.
+#' @param size Billboard point size. Interpreted according to `size_mode`.
+#'   `NULL` (default) auto-sizes from the scene bounds.
 #' @param alpha Point opacity.
+#' @param size_mode How `size` is interpreted. `"world"` (default) treats it as
+#'   an absolute length in scene units, so points stay a fixed size no matter
+#'   how many are plotted. `"relative"` treats it as a fraction of the point
+#'   cloud's own radius (the pre-0.2 behaviour).
 #'
 #' @export
-as_babylon_points <- function(x, color = "black", size = 0.02, alpha = 1) {
+as_babylon_points <- function(x, color = "black", size = NULL, alpha = 1,
+                              size_mode = c("world", "relative")) {
+  size_mode <- normalize_size_mode(size_mode)
   x <- validate_xyz_matrix(x)
   color <- normalize_point_colors(color, nrow(x))
 
@@ -146,7 +197,8 @@ as_babylon_points <- function(x, color = "black", size = 0.02, alpha = 1) {
       type = "points3d",
       points = unname(x),
       color = color,
-      size = size,
+      size = normalize_element_size(size, "size"),
+      size_mode = size_mode,
       alpha = alpha
     ),
     class = c("babylon_points", "list")
@@ -157,8 +209,13 @@ as_babylon_points <- function(x, color = "black", size = 0.02, alpha = 1) {
 #'
 #' @param x,y,z Point coordinates.
 #' @param color Point color, or a vector of colors with one entry per point.
-#' @param size Billboard point size relative to scene radius.
+#' @param size Billboard point size. Interpreted according to `size_mode`.
+#'   `NULL` (default) auto-sizes from the scene bounds.
 #' @param alpha Point opacity.
+#' @param size_mode How `size` is interpreted. `"world"` (default) treats it as
+#'   an absolute length in scene units, so a single point renders at the same
+#'   size as one point among hundreds. `"relative"` treats it as a fraction of
+#'   the point cloud's own radius (the pre-0.2 behaviour).
 #' @param add Whether to add the object to the current Babylonian scene. Use
 #'   `add = FALSE` to start a fresh scene.
 #' @param axes Whether to draw lightweight scene axes, ticks, labels, and a
@@ -171,8 +228,9 @@ points3d <- function(
   y = NULL,
   z = NULL,
   color = "black",
-  size = 0.02,
+  size = NULL,
   alpha = 1,
+  size_mode = c("world", "relative"),
   add = TRUE,
   axes = TRUE,
   nticks = 5
@@ -185,7 +243,13 @@ points3d <- function(
     x <- y
     y <- NULL
   }
-  points <- as_babylon_points(xyz_matrix(x, y, z), color = color, size = size, alpha = alpha)
+  points <- as_babylon_points(
+    xyz_matrix(x, y, z),
+    color = color,
+    size = size,
+    alpha = alpha,
+    size_mode = size_mode
+  )
   append_scene_objects(list(points), add = add, axes = axes, nticks = nticks, base = base)
 }
 
@@ -198,12 +262,17 @@ rgl_sphere_radius_factor <- function() {
 #' Render a 3D scatterplot with spheres
 #'
 #' @param x,y,z Point coordinates.
-#' @param radius Sphere radius relative to scene radius. Babylonian applies a
-#'   small compatibility factor internally so values feel closer to
-#'   `rgl::spheres3d()`.
+#' @param radius Sphere radius. Interpreted according to `size_mode`. `NULL`
+#'   (default) auto-sizes from the scene bounds.
 #' @param color Sphere color, or a vector of colors with one entry per point.
 #' @param alpha Sphere opacity.
 #' @param specularity Optional sphere specularity.
+#' @param size_mode How `radius` is interpreted. `"world"` (default) treats it
+#'   as an absolute radius in scene units, so spheres keep a fixed size whether
+#'   you plot one point or hundreds, and whether they are tightly clustered or
+#'   spread apart. `"relative"` treats it as a fraction of the point cloud's own
+#'   radius and applies a small `rgl::spheres3d()` compatibility factor (the
+#'   pre-0.2 behaviour).
 #' @param add Whether to add the object to the current Babylonian scene. Use
 #'   `add = FALSE` to start a fresh scene.
 #' @param axes Whether to draw lightweight scene axes, ticks, labels, and a
@@ -215,14 +284,16 @@ spheres3d <- function(
   x,
   y = NULL,
   z = NULL,
-  radius = 0.03,
+  radius = NULL,
   color = "gray40",
   alpha = 1,
   specularity = "black",
+  size_mode = c("world", "relative"),
   add = TRUE,
   axes = TRUE,
   nticks = 5
 ) {
+  size_mode <- normalize_size_mode(size_mode)
   base <- resolve_scene_base(x)
   if (!is.null(base)) {
     if (is.null(y) || !is.null(z)) {
@@ -233,12 +304,16 @@ spheres3d <- function(
   }
   points <- xyz_matrix(x, y, z)
   color <- normalize_point_colors(color, nrow(points))
-  radius <- as.numeric(radius[[1]]) * rgl_sphere_radius_factor()
+  radius <- normalize_element_size(radius, "radius")
+  if (identical(size_mode, "relative") && !is.null(radius)) {
+    radius <- radius * rgl_sphere_radius_factor()
+  }
 
   spheres <- list(
     type = "spheres3d",
     points = unname(points),
     radius = radius,
+    size_mode = size_mode,
     color = color,
     alpha = alpha,
     specularity = normalize_babylon_specularity(specularity)
@@ -255,8 +330,12 @@ spheres3d <- function(
 #' @param x,y,z Segment endpoint coordinates.
 #' @param color Segment color.
 #' @param alpha Reserved for future transparency support.
-#' @param width Relative segment width hint. Babylon line meshes are rendered as
-#'   lightweight screen-space lines, so this is currently informational only.
+#' @param width Segment thickness. `NULL` (default) draws thin screen-space
+#'   lines. A number draws tubes, interpreted according to `size_mode`.
+#' @param size_mode How `width` is interpreted. `"world"` (default) treats it as
+#'   an absolute tube radius in scene units, so thickness no longer depends on
+#'   how long the segments are. `"relative"` restores the pre-0.2 behaviour,
+#'   where `width > 1` scales against the scene radius.
 #' @param add Whether to add the object to the current Babylonian scene. Use
 #'   `add = FALSE` to start a fresh scene.
 #' @param axes Whether to draw lightweight scene axes, ticks, labels, and a
@@ -270,11 +349,13 @@ segments3d <- function(
   z = NULL,
   color = "black",
   alpha = 1,
-  width = 1,
+  width = NULL,
+  size_mode = c("world", "relative"),
   add = TRUE,
   axes = TRUE,
   nticks = 5
 ) {
+  size_mode <- normalize_size_mode(size_mode)
   base <- resolve_scene_base(x)
   if (!is.null(base)) {
     if (is.null(y) || !is.null(z)) {
@@ -295,7 +376,8 @@ segments3d <- function(
       points = unname(points),
       color = normalize_segment_colors(color, nrow(points) / 2L),
       alpha = alpha,
-      width = width
+      width = normalize_element_size(width, "width"),
+      size_mode = size_mode
     ),
     class = c("babylon_segments", "list")
   )
@@ -311,7 +393,12 @@ segments3d <- function(
 #' @param x,y,z Line coordinates.
 #' @param color Line color.
 #' @param alpha Reserved for future transparency support.
-#' @param width Relative line width hint.
+#' @param width Line thickness. `NULL` (default) draws a thin screen-space line.
+#'   A number draws a tube, interpreted according to `size_mode`.
+#' @param size_mode How `width` is interpreted. `"world"` (default) treats it as
+#'   an absolute tube radius in scene units, so thickness no longer depends on
+#'   the length of the line. `"relative"` restores the pre-0.2 behaviour, where
+#'   `width > 1` scales against the scene radius.
 #' @param add Whether to add the object to the current Babylonian scene. Use
 #'   `add = FALSE` to start a fresh scene.
 #' @param axes Whether to draw lightweight scene axes, ticks, labels, and a
@@ -325,11 +412,13 @@ lines3d <- function(
   z = NULL,
   color = "black",
   alpha = 1,
-  width = 1,
+  width = NULL,
+  size_mode = c("world", "relative"),
   add = TRUE,
   axes = TRUE,
   nticks = 5
 ) {
+  size_mode <- normalize_size_mode(size_mode)
   base <- resolve_scene_base(x)
   if (!is.null(base)) {
     if (is.null(y) || !is.null(z)) {
@@ -349,7 +438,8 @@ lines3d <- function(
       points = unname(points),
       color = normalize_babylon_color(color),
       alpha = alpha,
-      width = width
+      width = normalize_element_size(width, "width"),
+      size_mode = size_mode
     ),
     class = c("babylon_lines", "list")
   )

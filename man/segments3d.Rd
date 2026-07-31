@@ -10,7 +10,8 @@ segments3d(
   z = NULL,
   color = "black",
   alpha = 1,
-  width = 1,
+  width = NULL,
+  size_mode = c("world", "relative"),
   add = TRUE,
   axes = TRUE,
   nticks = 5
@@ -23,8 +24,13 @@ segments3d(
 
 \item{alpha}{Reserved for future transparency support.}
 
-\item{width}{Relative segment width hint. Babylon line meshes are rendered as
-lightweight screen-space lines, so this is currently informational only.}
+\item{width}{Segment thickness. `NULL` (default) draws thin screen-space
+lines. A number draws tubes, interpreted according to `size_mode`.}
+
+\item{size_mode}{How `width` is interpreted. `"world"` (default) treats it as
+an absolute tube radius in scene units, so thickness no longer depends on
+how long the segments are. `"relative"` restores the pre-0.2 behaviour,
+where `width > 1` scales against the scene radius.}
 
 \item{add}{Whether to add the object to the current Babylonian scene. Use
 `add = FALSE` to start a fresh scene.}

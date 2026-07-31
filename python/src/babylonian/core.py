@@ -906,10 +906,21 @@ class Scene:
         z: Any = None,
         *,
         color: str | Sequence[str] = "black",
-        size: float = 0.02,
+        size: float | None = None,
         alpha: float = 1.0,
+        size_mode: str = "world",
     ) -> "Scene":
-        return self.add(points3d(x, y=y, z=z, color=color, size=size, alpha=alpha))
+        return self.add(
+            points3d(
+                x,
+                y=y,
+                z=z,
+                color=color,
+                size=size,
+                alpha=alpha,
+                size_mode=size_mode,
+            )
+        )
 
     def add_spheres(
         self,
@@ -917,10 +928,11 @@ class Scene:
         y: Any = None,
         z: Any = None,
         *,
-        radius: float = 0.03,
+        radius: float | None = None,
         color: str | Sequence[str] = "gray40",
         alpha: float = 1.0,
         specularity: str = "#000000",
+        size_mode: str = "world",
     ) -> "Scene":
         return self.add(
             spheres3d(
@@ -931,6 +943,7 @@ class Scene:
                 color=color,
                 alpha=alpha,
                 specularity=specularity,
+                size_mode=size_mode,
             )
         )
 
@@ -942,10 +955,13 @@ class Scene:
         *,
         color: str | Sequence[str] = "black",
         alpha: float = 1.0,
-        width: float = 1.0,
+        width: float | None = None,
+        size_mode: str = "world",
     ) -> "Scene":
         return self.add(
-            segments3d(x, y=y, z=z, color=color, alpha=alpha, width=width)
+            segments3d(
+                x, y=y, z=z, color=color, alpha=alpha, width=width, size_mode=size_mode
+            )
         )
 
     def add_lines(
@@ -956,9 +972,14 @@ class Scene:
         *,
         color: str = "black",
         alpha: float = 1.0,
-        width: float = 1.0,
+        width: float | None = None,
+        size_mode: str = "world",
     ) -> "Scene":
-        return self.add(lines3d(x, y=y, z=z, color=color, alpha=alpha, width=width))
+        return self.add(
+            lines3d(
+                x, y=y, z=z, color=color, alpha=alpha, width=width, size_mode=size_mode
+            )
+        )
 
     def add_text(
         self,
@@ -3400,7 +3421,11 @@ def mesh_dist3d(
             "points": seg_points,
             "color": seg_colors,
             "alpha": 1.0,
-            "width": 1,
+            # None keeps these as thin screen-space lines. Under `size_mode`
+            # "world" an explicit width would be read as a tube radius in scene
+            # units, which would render displacement vectors as fat tubes.
+            "width": None,
+            "size_mode": "world",
         }
         if alpha <= 0:
             # Hide the mesh surface but keep it for camera framing
@@ -4228,23 +4253,57 @@ def aha_segments3d(
     return seq_mesh
 
 
+# Element sizing --------------------------------------------------------------
+# ``size_mode="world"`` (the default) treats radius/size/width as absolute
+# lengths in scene units, so elements keep a fixed size regardless of how many
+# points are plotted or how tightly they cluster.
+#
+# ``size_mode="relative"`` restores the legacy behaviour, where the value is a
+# fraction of the plotted point cloud's own radius. That is what made spheres
+# shrink as points bunched together, and made a single point collapse to a
+# hardcoded fallback scale.
+_SIZE_MODES = ("world", "relative")
+
+
+def _normalize_size_mode(size_mode: str) -> str:
+    if size_mode not in _SIZE_MODES:
+        raise ValueError(
+            f"`size_mode` must be one of {_SIZE_MODES!r}, got {size_mode!r}."
+        )
+    return size_mode
+
+
+def _normalize_element_size(value: float | None, *, name: str) -> float | None:
+    """Sizes are optional: ``None`` means auto-size from the scene bounds."""
+    if value is None:
+        return None
+    return _normalize_scalar(value, name=name, lower=0)
+
+
 def points3d(
     x: Any,
     y: Any = None,
     z: Any = None,
     *,
     color: str | Sequence[str] = "black",
-    size: float = 0.02,
+    size: float | None = None,
     alpha: float = 1.0,
+    size_mode: str = "world",
 ) -> dict[str, Any]:
     points = _normalize_xyz_points(x, y, z, name="points")
     return {
         "type": "points3d",
         "points": points,
         "color": _normalize_color_sequence(color, n=len(points)),
-        "size": _normalize_scalar(size, name="size", lower=0),
+        "size": _normalize_element_size(size, name="size"),
+        "size_mode": _normalize_size_mode(size_mode),
         "alpha": _normalize_scalar(alpha, name="alpha", lower=0),
     }
+
+
+# Babylon spheres read larger than rgl spheres for the same nominal radius, so
+# "relative" mode keeps a small compatibility factor to match rgl expectations.
+_RGL_SPHERE_RADIUS_FACTOR = 1.0 / 12.0
 
 
 def spheres3d(
@@ -4252,16 +4311,22 @@ def spheres3d(
     y: Any = None,
     z: Any = None,
     *,
-    radius: float = 0.03,
+    radius: float | None = None,
     color: str | Sequence[str] = "gray40",
     alpha: float = 1.0,
     specularity: str = "#000000",
+    size_mode: str = "world",
 ) -> dict[str, Any]:
     points = _normalize_xyz_points(x, y, z, name="points")
+    size_mode = _normalize_size_mode(size_mode)
+    radius = _normalize_element_size(radius, name="radius")
+    if size_mode == "relative" and radius is not None:
+        radius *= _RGL_SPHERE_RADIUS_FACTOR
     return {
         "type": "spheres3d",
         "points": points,
-        "radius": _normalize_scalar(radius, name="radius", lower=0),
+        "radius": radius,
+        "size_mode": size_mode,
         "color": _normalize_color_sequence(color, n=len(points)),
         "alpha": _normalize_scalar(alpha, name="alpha", lower=0),
         "specularity": _normalize_color(specularity),
@@ -4275,7 +4340,8 @@ def segments3d(
     *,
     color: str | Sequence[str] = "black",
     alpha: float = 1.0,
-    width: float = 1.0,
+    width: float | None = None,
+    size_mode: str = "world",
 ) -> dict[str, Any]:
     points = _normalize_xyz_points(x, y, z, name="points")
     if len(points) % 2 != 0:
@@ -4285,7 +4351,8 @@ def segments3d(
         "points": points,
         "color": _normalize_color_sequence(color, n=len(points) // 2),
         "alpha": _normalize_scalar(alpha, name="alpha", lower=0),
-        "width": _normalize_scalar(width, name="width", lower=0),
+        "width": _normalize_element_size(width, name="width"),
+        "size_mode": _normalize_size_mode(size_mode),
     }
 
 
@@ -4296,7 +4363,8 @@ def lines3d(
     *,
     color: str = "black",
     alpha: float = 1.0,
-    width: float = 1.0,
+    width: float | None = None,
+    size_mode: str = "world",
 ) -> dict[str, Any]:
     points = _normalize_xyz_points(x, y, z, name="points")
     if len(points) < 2:
@@ -4306,7 +4374,8 @@ def lines3d(
         "points": points,
         "color": _normalize_color(color),
         "alpha": _normalize_scalar(alpha, name="alpha", lower=0),
-        "width": _normalize_scalar(width, name="width", lower=0),
+        "width": _normalize_element_size(width, name="width"),
+        "size_mode": _normalize_size_mode(size_mode),
     }
 
 

@@ -1825,9 +1825,95 @@ HTMLWidgets.widget({
       return radius;
     }
 
+    // --- Element sizing ----------------------------------------------------
+    // Every primitive carries a `size_mode` that says how its radius/size/width
+    // should be read:
+    //
+    //   "world" (default)  the value is an absolute length in scene units, so
+    //                      elements keep a fixed size no matter how many points
+    //                      are plotted or how tightly they cluster.
+    //   "relative"         legacy behaviour: the value is a fraction of the
+    //                      primitive's own point-cloud radius, which made
+    //                      spheres shrink as points bunched up and made a lone
+    //                      point collapse to the degenerate fallback below.
+    //
+    // `autoScaleRadius` backs the "no explicit size given" case. It is derived
+    // once per render from every primitive's geometry, so an omitted size stays
+    // put as points are added or removed. currentSceneBounds cannot be used
+    // here: frameScene() runs from scheduleFrame() *inside* the primitive loop,
+    // so it is still null while the first primitive is being built.
+    var autoScaleRadius = 1;
+
+    function computeAutoScaleRadius(objects) {
+      var min = [Infinity, Infinity, Infinity];
+      var max = [-Infinity, -Infinity, -Infinity];
+      var seen = false;
+
+      function consume(x, y, z) {
+        if (!isFinite(x) || !isFinite(y) || !isFinite(z)) {
+          return;
+        }
+        var v = [x, y, z];
+        for (var d = 0; d < 3; d++) {
+          if (v[d] < min[d]) { min[d] = v[d]; }
+          if (v[d] > max[d]) { max[d] = v[d]; }
+        }
+        seen = true;
+      }
+
+      (objects || []).forEach(function(primitive) {
+        if (!primitive) {
+          return;
+        }
+        if (Array.isArray(primitive.points)) {
+          primitive.points.forEach(function(coords) {
+            if (coords && coords.length >= 3) {
+              consume(Number(coords[0]), Number(coords[1]), Number(coords[2]));
+            }
+          });
+        }
+        // mesh3d stores positions as a flat [x, y, z, x, y, z, ...] array.
+        if (Array.isArray(primitive.vertices)) {
+          for (var i = 0; i + 2 < primitive.vertices.length; i += 3) {
+            consume(
+              Number(primitive.vertices[i]),
+              Number(primitive.vertices[i + 1]),
+              Number(primitive.vertices[i + 2])
+            );
+          }
+        }
+      });
+
+      if (!seen) {
+        return 1;
+      }
+
+      var dx = max[0] - min[0];
+      var dy = max[1] - min[1];
+      var dz = max[2] - min[2];
+      var radius = Math.sqrt(dx * dx + dy * dy + dz * dz) / 2;
+      return isFinite(radius) && radius > 0 ? radius : 1;
+    }
+
+    // Resolves a sphere radius / billboard size. `relativeBase` is only
+    // evaluated in legacy "relative" mode. `autoFraction` is the share of the
+    // scene radius used when no explicit size was supplied.
+    function resolveElementSize(value, sizeMode, relativeBase, autoFraction) {
+      // R sends an omitted size as JSON `{}` and Python as `null`; both land
+      // here as "no value", as does a non-finite number.
+      var numeric = (value === undefined || value === null) ? NaN : Number(value);
+      var given = isFinite(numeric) && numeric > 0;
+
+      if (sizeMode === "relative") {
+        return Math.max(relativeBase() * (given ? numeric : autoFraction), 1e-6);
+      }
+
+      return given ? numeric : Math.max(autoScaleRadius * autoFraction, 1e-6);
+    }
+
     function pointCloudRadius(points) {
       if (!points || !points.length) {
-        return 1;
+        return autoScaleRadius;
       }
 
       var min = new BABYLON.Vector3(Infinity, Infinity, Infinity);
@@ -1842,7 +1928,10 @@ HTMLWidgets.widget({
       });
 
       var radius = max.subtract(min).length() / 2;
-      return !isFinite(radius) || radius <= 0 ? 1 : radius;
+      // A single point (or any perfectly degenerate cloud) has zero extent.
+      // Fall back to the whole-scene scale rather than a hardcoded 1 world
+      // unit, which is what used to render a lone point invisibly small.
+      return !isFinite(radius) || radius <= 0 ? autoScaleRadius : radius;
     }
 
     function normalizeVector(v) {
@@ -5382,7 +5471,6 @@ HTMLWidgets.widget({
       var colors = [];
       var fallback = BABYLON.Color4.FromColor3(BABYLON.Color3.FromHexString("#111111"), primitive.alpha === undefined ? 1 : primitive.alpha);
       var alpha = primitive.alpha === undefined ? 1 : Number(primitive.alpha);
-      var width = primitive.width === undefined ? 1 : Number(primitive.width);
 
       for (var i = 0; i < primitive.points.length; i += 2) {
         var segmentColor = coerceColor4(
@@ -5398,16 +5486,17 @@ HTMLWidgets.widget({
         colors.push([segmentColor, segmentColor]);
       }
 
-      if (isFinite(width) && width > 1) {
+      var allPoints = [];
+      for (var p = 0; p < lines.length; p++) {
+        allPoints.push(lines[p][0]);
+        allPoints.push(lines[p][1]);
+      }
+      var radius = resolveTubeRadius(primitive, allPoints);
+
+      if (radius !== null) {
         // Render each segment as a small tube so width is honoured. We merge
         // the per-segment tubes into one mesh so the editor still sees a
         // single primitive node.
-        var allPoints = [];
-        for (var p = 0; p < lines.length; p++) {
-          allPoints.push(lines[p][0]);
-          allPoints.push(lines[p][1]);
-        }
-        var radius = polylineTubeRadius(allPoints, width);
         var tubeMeshes = [];
         for (var s = 0; s < lines.length; s++) {
           var segMesh = BABYLON.MeshBuilder.CreateTube(
@@ -5474,12 +5563,11 @@ HTMLWidgets.widget({
       var points = primitive.points.map(function(coords) {
         return new BABYLON.Vector3(coords[0], coords[1], coords[2]);
       });
-      var width = primitive.width === undefined ? 1 : Number(primitive.width);
       var color3 = coerceColor3(primitive.color, BABYLON.Color3.FromHexString("#111111"));
       var alpha = primitive.alpha === undefined ? 1 : Number(primitive.alpha);
+      var radius = resolveTubeRadius(primitive, points);
 
-      if (isFinite(width) && width > 1) {
-        var radius = polylineTubeRadius(points, width);
+      if (radius !== null) {
         var tube = registerNode(BABYLON.MeshBuilder.CreateTube(
           name,
           {
@@ -5542,6 +5630,31 @@ HTMLWidgets.widget({
       // Roughly mimic rgl::lineWidth pixel-style scaling: width 1 ≈ 0.0015 of
       // the scene radius, scaling linearly from there.
       return Math.max(1e-5, width * 0.0015 * sceneRadius);
+    }
+
+    // Resolves the tube radius for a segment/polyline primitive, or null to
+    // draw a thin screen-space line instead.
+    //
+    //   width omitted        -> null (thin CreateLines path, the default look)
+    //   size_mode "world"    -> width IS the tube radius, in world units, so
+    //                           thickness no longer tracks segment length
+    //   size_mode "relative" -> legacy: width > 1 scales against scene radius
+    function resolveTubeRadius(primitive, points) {
+      var width = primitive.width;
+      if (width === undefined || width === null) {
+        return null;
+      }
+
+      var numeric = Number(width);
+      if (!isFinite(numeric) || numeric <= 0) {
+        return null;
+      }
+
+      if (primitive.size_mode === "relative") {
+        return numeric > 1 ? polylineTubeRadius(points, numeric) : null;
+      }
+
+      return numeric;
     }
 
     function registerEditableTarget(targets, primitive, index, node, kind, label, extras) {
@@ -6449,6 +6562,10 @@ HTMLWidgets.widget({
           }
         }
 
+        // Derive the scene scale up front so auto-sized elements do not depend
+        // on primitive order (frameScene() only runs later, from scheduleFrame).
+        autoScaleRadius = computeAutoScaleRadius(objects);
+
         objects.forEach(function(primitive) {
           if (primitive.type === "light3d") {
             hasCustomLights = true;
@@ -6545,9 +6662,12 @@ HTMLWidgets.widget({
             }
             scheduleFrame();
           } else if (primitive.type === "points3d") {
-            var pointSize = primitive.size || 0.02;
-            var boundsRadius = pointCloudRadius(primitive.points);
-            var billboardSize = Math.max(boundsRadius * pointSize, 0.001);
+            var billboardSize = resolveElementSize(
+              primitive.size,
+              primitive.size_mode,
+              function() { return pointCloudRadius(primitive.points); },
+              0.02
+            );
             primitive.points.forEach(function(coords, idx) {
               var pointColor = pointColorAt(primitive.color, idx, "#111111");
               createPointBillboard(
@@ -6566,9 +6686,14 @@ HTMLWidgets.widget({
             createPolyline(primitive, name);
             scheduleFrame();
           } else if (primitive.type === "spheres3d") {
-            var sphereRadius = primitive.radius || 0.03;
-            var sphereBoundsRadius = pointCloudRadius(primitive.points);
-            var scatterRadius = Math.max(sphereBoundsRadius * sphereRadius, 0.001);
+            // 0.0025 == the legacy default radius (0.03) folded through the
+            // rgl sphere compatibility factor (1/12).
+            var scatterRadius = resolveElementSize(
+              primitive.radius,
+              primitive.size_mode,
+              function() { return pointCloudRadius(primitive.points); },
+              0.0025
+            );
             var templates = {};
             primitive.points.forEach(function(coords, idx) {
               var sphereColor = pointColorAt(primitive.color, idx, "#666666");
