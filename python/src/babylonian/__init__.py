@@ -48,6 +48,13 @@ from .core import (
     translate_geometry3d,
     wireframe3d,
 )
+from .dicom import (
+    compute_contours3d,
+    find_cine_series,
+    image_stack3d,
+    list_dicom_series,
+    read_dicom_stack,
+)
 from .interaction import (
     apply_scene_state,
     create_pose_3d,
@@ -64,11 +71,14 @@ __all__ = [
     "as_babylon_light",
     "as_babylon_mesh",
     "clear_scene3d",
+    "compute_contours3d",
     "create_pose_3d",
     "displacement_heatmap3d",
     "dof3d",
     "extract_model_geometry3d",
     "edit_scene3d",
+    "find_cine_series",
+    "image_stack3d",
     "extract_geometry3d",
     "import_model3d",
     "last_scene_state",
@@ -89,7 +99,9 @@ __all__ = [
     "pbr_material3d",
     "points3d",
     "postprocess3d",
+    "list_dicom_series",
     "plot3d",
+    "read_dicom_stack",
     "replace_geometry3d",
     "render_scene3d",
     "replace_model_geometry3d",

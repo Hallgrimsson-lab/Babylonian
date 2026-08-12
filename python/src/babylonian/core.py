@@ -58,6 +58,15 @@ def _scene_iframe_limitations(scene: "Scene") -> list[str]:
         for obj in scene.objects
     ):
         limitations.append("morph target deformation")
+    if any(
+        isinstance(obj, dict)
+        and obj.get("type") == "image_stack3d"
+        and obj.get("clip_meshes")
+        for obj in scene.objects
+    ):
+        limitations.append(
+            "image-stack mesh clipping and animation-synced cine playback"
+        )
     return limitations
 
 
@@ -1922,6 +1931,7 @@ def _widget_html(scene: Scene, width: int, height: int, element_id: str) -> str:
   var min = new BABYLON.Vector3(Infinity, Infinity, Infinity);
   var max = new BABYLON.Vector3(-Infinity, -Infinity, -Infinity);
   var assetPromises = [];
+  var _imageStacks = [];
   (payload.objects || []).forEach(function(object, index) {{
     if (object.type === "light3d") {{
       hasCustomLights = true;
@@ -1977,6 +1987,88 @@ def _widget_html(scene: Scene, width: int, height: int, element_id: str) -> str:
         segMesh.alpha = segAlpha;
         segMesh.isPickable = false;
       }}
+      return;
+    }}
+    if (object.type === "image_stack3d") {{
+      // Static viewer port of the widget's image-stack renderer: textured
+      // slice planes, slice/phase sliders, contour lines.  Mesh clipping
+      // and animation-synced playback need the interactive widget.
+      var stName = object.name || ("image_stack3d_" + index);
+      var stSlices = object.slices || [];
+      var stPhases = object.num_phases || 1;
+      var stOpacity = object.opacity === undefined ? 1 : Number(object.opacity);
+      var stEntry = {{ planes: [], textures: [], contours: [], numSlices: stSlices.length, numPhases: stPhases }};
+      stSlices.forEach(function(sliceDef, si) {{
+        var ps = sliceDef.pixel_spacing || [1, 1];
+        var planeWidth = sliceDef.columns * ps[1];
+        var planeHeight = sliceDef.rows * ps[0];
+        var planeMesh = BABYLON.MeshBuilder.CreatePlane(
+          stName + "-slice-" + si, {{ width: planeWidth, height: planeHeight }}, scene
+        );
+        // ImagePositionPatient is the top-left corner; offset to the center
+        var pos = sliceDef.position, rd = sliceDef.row_direction, cd = sliceDef.col_direction;
+        planeMesh.position = new BABYLON.Vector3(
+          pos[0] + rd[0] * planeWidth * 0.5 + cd[0] * planeHeight * 0.5,
+          pos[1] + rd[1] * planeWidth * 0.5 + cd[1] * planeHeight * 0.5,
+          pos[2] + rd[2] * planeWidth * 0.5 + cd[2] * planeHeight * 0.5
+        );
+        var rowVec = new BABYLON.Vector3(rd[0], rd[1], rd[2]);
+        var colVec = new BABYLON.Vector3(cd[0], cd[1], cd[2]);
+        var normVec = BABYLON.Vector3.Cross(rowVec, colVec);
+        normVec.normalize();
+        planeMesh.rotationQuaternion = BABYLON.Quaternion.FromRotationMatrix(BABYLON.Matrix.FromValues(
+          rowVec.x, rowVec.y, rowVec.z, 0,
+          colVec.x, colVec.y, colVec.z, 0,
+          normVec.x, normVec.y, normVec.z, 0,
+          0, 0, 0, 1
+        ));
+        var stMat = new BABYLON.StandardMaterial(stName + "-mat-" + si, scene);
+        stMat.disableLighting = true;
+        stMat.backFaceCulling = false;
+        stMat.alpha = stOpacity;
+        var sliceTextures = [];
+        for (var pi = 0; pi < stPhases; pi++) {{
+          var stUri = sliceDef.images && sliceDef.images[pi];
+          sliceTextures.push(stUri ? new BABYLON.Texture(
+            stUri, scene, false, true, BABYLON.Texture.BILINEAR_SAMPLINGMODE
+          ) : null);
+        }}
+        if (sliceTextures[0]) stMat.emissiveTexture = sliceTextures[0];
+        planeMesh.material = stMat;
+        planeMesh.isVisible = (si === 0);
+        planeMesh.isPickable = false;
+        planeMesh.computeWorldMatrix(true);
+        var pbox = planeMesh.getBoundingInfo().boundingBox;
+        min = BABYLON.Vector3.Minimize(min, pbox.minimumWorld);
+        max = BABYLON.Vector3.Maximize(max, pbox.maximumWorld);
+        stEntry.planes.push(planeMesh);
+        stEntry.textures.push(sliceTextures);
+      }});
+      if (object.contours) {{
+        var cColors = object.contour_colors || {{}};
+        Object.keys(object.contours).forEach(function(cName) {{
+          var cData = object.contours[cName] || [];
+          var cCol3 = BABYLON.Color3.FromHexString(cColors[cName] || "#ffffff");
+          cData.forEach(function(phaseRow, cpi) {{
+            if (!stEntry.contours[cpi]) stEntry.contours[cpi] = [];
+            (phaseRow || []).forEach(function(cPts, csi) {{
+              if (!stEntry.contours[cpi][csi]) stEntry.contours[cpi][csi] = [];
+              if (cPts && cPts.length >= 2) {{
+                var lineMesh = BABYLON.MeshBuilder.CreateLines(
+                  stName + "-contour-" + cName + "-p" + cpi + "-s" + csi,
+                  {{ points: cPts.map(function(p) {{ return new BABYLON.Vector3(p[0], p[1], p[2]); }}) }},
+                  scene
+                );
+                lineMesh.color = cCol3;
+                lineMesh.isPickable = false;
+                lineMesh.isVisible = (cpi === 0 && csi === 0);
+                stEntry.contours[cpi][csi].push(lineMesh);
+              }}
+            }});
+          }});
+        }});
+      }}
+      _imageStacks.push(stEntry);
       return;
     }}
     if (object.type !== "mesh3d") return;
@@ -2052,6 +2144,57 @@ def _widget_html(scene: Scene, width: int, height: int, element_id: str) -> str:
     renderScaleBar();
   }});
   engine.resize();
+  if (_imageStacks.length > 0) {{
+    var _isState = {{ slice: 0, phase: 0 }};
+    var _applyImageStackState = function() {{
+      _imageStacks.forEach(function(st) {{
+        st.planes.forEach(function(pl, si) {{ pl.isVisible = (si === _isState.slice); }});
+        var texRow = st.textures[_isState.slice] || [];
+        var stTex = texRow[Math.min(_isState.phase, texRow.length - 1)];
+        if (stTex && st.planes[_isState.slice]) {{
+          st.planes[_isState.slice].material.emissiveTexture = stTex;
+        }}
+        st.contours.forEach(function(phaseRow, cpi) {{
+          (phaseRow || []).forEach(function(cell, csi) {{
+            (cell || []).forEach(function(lm) {{
+              lm.isVisible = (cpi === _isState.phase && csi === _isState.slice);
+            }});
+          }});
+        }});
+      }});
+    }};
+    var _isMaxSlices = Math.max.apply(null, _imageStacks.map(function(s) {{ return s.numSlices; }}));
+    var _isMaxPhases = Math.max.apply(null, _imageStacks.map(function(s) {{ return s.numPhases; }}));
+    var isBar = document.createElement("div");
+    isBar.style.cssText = "position:absolute;top:0;left:0;right:0;z-index:10;padding:8px 12px;background:rgba(255,255,255,0.92);border-bottom:1px solid rgba(15,23,42,0.12);font-family:Menlo,Monaco,Consolas,monospace;font-size:12px;display:flex;align-items:center;gap:8px;";
+    var _isAddSlider = function(labelText, count, getVal, setVal) {{
+      var lab = document.createElement("span");
+      lab.style.cssText = "color:#334155;flex-shrink:0;";
+      var updateLab = function() {{ lab.textContent = labelText + " " + (getVal() + 1) + "/" + count; }};
+      updateLab();
+      var sl = document.createElement("input");
+      sl.type = "range"; sl.min = "0"; sl.max = String(count - 1); sl.step = "1"; sl.value = "0";
+      sl.style.cssText = "flex:1;margin:0;";
+      sl.addEventListener("input", function() {{
+        setVal(Number(sl.value));
+        updateLab();
+        _applyImageStackState();
+      }});
+      isBar.appendChild(lab);
+      isBar.appendChild(sl);
+    }};
+    if (_isMaxSlices > 1) {{
+      _isAddSlider("Slice", _isMaxSlices,
+        function() {{ return _isState.slice; }},
+        function(v) {{ _isState.slice = v; }});
+    }}
+    if (_isMaxPhases > 1) {{
+      _isAddSlider("Phase", _isMaxPhases,
+        function() {{ return _isState.phase; }},
+        function(v) {{ _isState.phase = v; }});
+    }}
+    if (isBar.childNodes.length > 0) canvas.parentElement.appendChild(isBar);
+  }}
   var _transportState = {{ playing: false, progress: 0, lastTimestamp: null, config: null, targets: [], slider: null, playBtn: null, label: null }};
   function _applySeqProgress(p) {{
     if (!_transportState.config || !_transportState.targets.length) return;
