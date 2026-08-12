@@ -29,6 +29,11 @@
 #' @param axes Whether to draw lightweight scene axes, ticks, labels, and a
 #'   bounding box.
 #' @param nticks Approximate number of tick marks per axis when `axes = TRUE`.
+#' @param legend_orientation Orientation of the on-canvas colour bar:
+#'   `"horizontal"` (default) or `"vertical"`.
+#' @param legend_position Corner for the on-canvas colour bar: `"topright"`
+#'   (default), `"topleft"`, `"bottomleft"`, `"bottomright"`, or a numeric
+#'   `c(x, y)` offset in pixels from the top-left of the canvas.
 #' @param ... Reserved for future mesh-distance options.
 #'
 #' @export
@@ -46,8 +51,12 @@ meshDist <- function(
   add = FALSE,
   axes = TRUE,
   nticks = 5,
+  legend_orientation = c("horizontal", "vertical"),
+  legend_position = "topright",
   ...
 ) {
+  legend_orientation <- match.arg(legend_orientation)
+
   meshdist_data <- compute_meshdist_data(
     reference = reference,
     target = target,
@@ -59,6 +68,8 @@ meshDist <- function(
     to = to,
     alpha = alpha
   )
+  meshdist_data$legend_orientation <- legend_orientation
+  meshdist_data$legend_position <- legend_position
 
   heatmap_mesh <- meshdist_shader_mesh(meshdist_data)
 
@@ -113,33 +124,30 @@ meshDist <- function(
 }
 
 meshdist_shader_mesh <- function(meshdist_data) {
+  # Encode signed distance into the normal channel as (val, 0, 0) per vertex
+  sd <- meshdist_data$signed_distances
+  encoded_normals <- as.numeric(rbind(sd, 0, 0))
+
   structure(
     list(
       type = "mesh3d",
       name = meshdist_data$reference_mesh$name,
       vertices = meshdist_data$reference_mesh$vertices,
       indices = meshdist_data$reference_mesh$indices,
+      normals = encoded_normals,
       material = comparison_heatmap_material(
         colorramp = meshdist_data$colorramp,
         limits = meshdist_data$limits,
         alpha = meshdist_data$alpha
-      ),
-      vertex_attributes = list(
-        comparisonPosition = list(
-          data = flatten_vertex_matrix(meshdist_data$target_vertices),
-          size = 3L
-        ),
-        referenceNormal = list(
-          data = flatten_vertex_matrix(meshdist_data$reference_normals),
-          size = 3L
-        )
       ),
       heatmap_legend = list(
         title = "Difference Scale",
         subtitle = "Signed displacement",
         colorramp = meshdist_data$colorramp,
         diff_min = meshdist_data$limits[1],
-        diff_max = meshdist_data$limits[2]
+        diff_max = meshdist_data$limits[2],
+        orientation = meshdist_data$legend_orientation %||% "horizontal",
+        position = meshdist_data$legend_position %||% "topright"
       )
     ),
     class = c("babylon_mesh", "list")
@@ -149,13 +157,14 @@ meshdist_shader_mesh <- function(meshdist_data) {
 comparison_heatmap_material <- function(colorramp, limits, alpha) {
   shader_material3d(
     name = "comparisonHeatmap",
-    vertex = comparison_heatmap_vertex_shader(),
-    fragment = comparison_heatmap_fragment_shader(),
-    attributes = c("position", "referenceNormal", "comparisonPosition"),
+    vertex = heatmap_vertex_shader(),
+    fragment = heatmap_fragment_shader(),
+    attributes = c("position", "normal"),
     uniforms = list(
       diffMin = limits[1],
       diffMax = limits[2],
-      alpha = alpha
+      alpha = alpha,
+      useLighting = 0
     ),
     textures = list(
       colorRamp = list(
@@ -170,42 +179,18 @@ comparison_heatmap_material <- function(colorramp, limits, alpha) {
   )
 }
 
-comparison_heatmap_vertex_shader <- function() {
-  paste(
-    "precision highp float;",
-    "attribute vec3 position;",
-    "attribute vec3 referenceNormal;",
-    "attribute vec3 comparisonPosition;",
-    "uniform mat4 worldViewProjection;",
-    "uniform float diffMin;",
-    "uniform float diffMax;",
-    "varying float vRampT;",
-    "varying float vLight;",
-    "void main(void) {",
-    "  vec3 normalDir = normalize(referenceNormal);",
-    "  float diffValue = dot(comparisonPosition - position, referenceNormal);",
-    "  float diffSpan = max(diffMax - diffMin, 0.000001);",
-    "  vRampT = clamp((diffValue - diffMin) / diffSpan, 0.0, 1.0);",
-    "  vLight = 0.4 + 0.6 * abs(dot(normalDir, normalize(vec3(0.35, 0.8, 0.45))));",
-    "  gl_Position = worldViewProjection * vec4(position, 1.0);",
-    "}",
-    sep = "\n"
-  )
+.read_glsl <- function(name) {
+  path <- system.file("glsl", name, package = "Babylonian")
+  if (!nzchar(path)) stop("GLSL file not found: ", name, call. = FALSE)
+  paste(readLines(path, warn = FALSE), collapse = "\n")
 }
 
-comparison_heatmap_fragment_shader <- function() {
-  paste(
-    "precision highp float;",
-    "uniform float alpha;",
-    "uniform sampler2D colorRamp;",
-    "varying float vRampT;",
-    "varying float vLight;",
-    "void main(void) {",
-    "  vec3 vColor = texture2D(colorRamp, vec2(vRampT, 0.5)).rgb;",
-    "  gl_FragColor = vec4(vColor * vLight, alpha);",
-    "}",
-    sep = "\n"
-  )
+heatmap_vertex_shader <- function() {
+  .read_glsl("heatmap.vert")
+}
+
+heatmap_fragment_shader <- function() {
+  .read_glsl("heatmap.frag")
 }
 
 #' Plot the `meshDist()` color scale as a 2D ggplot
@@ -214,6 +199,11 @@ comparison_heatmap_fragment_shader <- function() {
 #' but returns only a 2D scale bar plot instead of rendering the 3D scene.
 #'
 #' @inheritParams meshDist
+#' @param orientation `"horizontal"` (default) draws value along the x axis;
+#'   `"vertical"` draws it up the y axis with the labels on the right, which
+#'   suits placing the bar beside a tall figure.
+#' @param title,subtitle Plot labels. Override these when the scale is not a
+#'   signed displacement (e.g. `title = "Wall thickness"`, `subtitle = "mm"`).
 #'
 #' @export
 heatmap_scale <- function(
@@ -230,8 +220,12 @@ heatmap_scale <- function(
   add = FALSE,
   axes = TRUE,
   nticks = 5,
+  orientation = c("horizontal", "vertical"),
+  title = "Difference Scale",
+  subtitle = "Signed displacement",
   ...
 ) {
+  orientation <- match.arg(orientation)
   if (!requireNamespace("ggplot2", quietly = TRUE)) {
     stop("Package 'ggplot2' is required for `heatmap_scale()`.", call. = FALSE)
   }
@@ -248,27 +242,50 @@ heatmap_scale <- function(
     alpha = alpha
   )
 
-  scale_df <- data.frame(
-    x = seq(meshdist_data$limits[1], meshdist_data$limits[2], length.out = 256L),
-    y = 1,
-    fill = seq(meshdist_data$limits[1], meshdist_data$limits[2], length.out = 256L)
-  )
-  breaks <- unique(c(meshdist_data$limits[1], 0, meshdist_data$limits[2]))
+  values <- seq(meshdist_data$limits[1], meshdist_data$limits[2], length.out = 256L)
+  # Breaks at the two ends, plus zero when the scale actually spans it -- a
+  # sequential (0-anchored or all-positive) scale has no meaningful midpoint to
+  # mark, so do not force one in.
+  breaks <- unique(sort(c(meshdist_data$limits,
+                          if (prod(meshdist_data$limits) < 0) 0 else NULL)))
 
-  ggplot2::ggplot(scale_df, ggplot2::aes(x = x, y = y, fill = fill)) +
-    ggplot2::geom_raster() +
-    ggplot2::scale_fill_gradientn(colors = meshdist_data$colorramp, limits = meshdist_data$limits, guide = "none") +
-    ggplot2::scale_x_continuous(breaks = breaks, expand = c(0, 0)) +
-    ggplot2::scale_y_continuous(expand = c(0, 0)) +
-    ggplot2::labs(title = "Difference Scale", subtitle = "Signed displacement", x = NULL, y = NULL) +
-    ggplot2::theme_minimal(base_size = 11) +
-    ggplot2::theme(
-      panel.grid = ggplot2::element_blank(),
-      axis.text.y = ggplot2::element_blank(),
-      axis.ticks.y = ggplot2::element_blank(),
-      axis.title = ggplot2::element_blank(),
-      plot.title.position = "plot"
-    )
+  common <- list(
+    ggplot2::geom_raster(),
+    ggplot2::scale_fill_gradientn(colors = meshdist_data$colorramp,
+                                  limits = meshdist_data$limits, guide = "none"),
+    ggplot2::labs(title = title, subtitle = subtitle, x = NULL, y = NULL),
+    ggplot2::theme_minimal(base_size = 11)
+  )
+
+  if (orientation == "vertical") {
+    # value runs up the y axis; the bar is one raster column wide
+    scale_df <- data.frame(x = 1, y = values, fill = values)
+    ggplot2::ggplot(scale_df, ggplot2::aes(x = x, y = y, fill = fill)) +
+      common +
+      ggplot2::scale_y_continuous(breaks = breaks, position = "right",
+                                  expand = c(0, 0)) +
+      ggplot2::scale_x_continuous(expand = c(0, 0)) +
+      ggplot2::theme(
+        panel.grid = ggplot2::element_blank(),
+        axis.text.x = ggplot2::element_blank(),
+        axis.ticks.x = ggplot2::element_blank(),
+        axis.title = ggplot2::element_blank(),
+        plot.title.position = "plot"
+      )
+  } else {
+    scale_df <- data.frame(x = values, y = 1, fill = values)
+    ggplot2::ggplot(scale_df, ggplot2::aes(x = x, y = y, fill = fill)) +
+      common +
+      ggplot2::scale_x_continuous(breaks = breaks, expand = c(0, 0)) +
+      ggplot2::scale_y_continuous(expand = c(0, 0)) +
+      ggplot2::theme(
+        panel.grid = ggplot2::element_blank(),
+        axis.text.y = ggplot2::element_blank(),
+        axis.ticks.y = ggplot2::element_blank(),
+        axis.title = ggplot2::element_blank(),
+        plot.title.position = "plot"
+      )
+  }
 }
 
 compute_meshdist_data <- function(reference, target = NULL, distvec = NULL, colorramp, palette = NULL, limits = NULL, from = NULL, to = NULL, alpha = NULL) {
@@ -899,8 +916,11 @@ displacement_heatmap3d <- function(
   alpha = 1,
   wireframe = FALSE,
   displace = FALSE,
-  signed = FALSE
+  signed = FALSE,
+  legend_orientation = c("horizontal", "vertical"),
+  legend_position = "topright"
 ) {
+  legend_orientation <- match.arg(legend_orientation)
   # -- Resolve signed mode --
   signed_modes <- c("normal", "radial", "longitudinal", "circumferential",
                      "max_principal", "min_principal", "areal")
@@ -1044,7 +1064,8 @@ displacement_heatmap3d <- function(
     uniforms = list(
       diffMin = limits[1],
       diffMax = limits[2],
-      alpha = alpha
+      alpha = alpha,
+      useLighting = 0
     ),
     textures = list(
       colorRamp = list(
@@ -1076,7 +1097,9 @@ displacement_heatmap3d <- function(
     title = label,
     colorramp = unname(normalized_ramp),
     diff_min = limits[1],
-    diff_max = limits[2]
+    diff_max = limits[2],
+    orientation = legend_orientation,
+    position = legend_position
   )
 
   # -- Displacement vectors overlay --
@@ -1172,7 +1195,8 @@ displacement_heatmap3d <- function(
       uniforms = list(
         diffMin = limits[1],
         diffMax = limits[2],
-        alpha = 1
+        alpha = 1,
+        useLighting = 0
       ),
       textures = list(
         colorRamp = list(
@@ -1365,53 +1389,9 @@ compute_principal_strains <- function(ref_verts, tgt_verts, face_indices, mode) 
 # -- Displacement heatmap shaders --
 
 displacement_heatmap_vertex_shader <- function(signed = FALSE) {
-  if (isTRUE(signed)) {
-    paste(
-      "precision highp float;",
-      "attribute vec3 position;",
-      "attribute vec3 normal;",
-      "uniform mat4 worldViewProjection;",
-      "uniform float diffMin;",
-      "uniform float diffMax;",
-      "varying float vRampT;",
-      "void main(void) {",
-      "  float signedVal = normal.x;",
-      "  float diffSpan = max(diffMax - diffMin, 0.000001);",
-      "  vRampT = clamp((signedVal - diffMin) / diffSpan, 0.0, 1.0);",
-      "  gl_Position = worldViewProjection * vec4(position, 1.0);",
-      "}",
-      sep = "\n"
-    )
-  } else {
-    paste(
-      "precision highp float;",
-      "attribute vec3 position;",
-      "attribute vec3 normal;",
-      "uniform mat4 worldViewProjection;",
-      "uniform float diffMin;",
-      "uniform float diffMax;",
-      "varying float vRampT;",
-      "void main(void) {",
-      "  float mag = normal.x;",
-      "  float diffSpan = max(diffMax - diffMin, 0.000001);",
-      "  vRampT = clamp((mag - diffMin) / diffSpan, 0.0, 1.0);",
-      "  gl_Position = worldViewProjection * vec4(position, 1.0);",
-      "}",
-      sep = "\n"
-    )
-  }
+  heatmap_vertex_shader()
 }
 
 displacement_heatmap_fragment_shader <- function() {
-  paste(
-    "precision highp float;",
-    "uniform float alpha;",
-    "uniform sampler2D colorRamp;",
-    "varying float vRampT;",
-    "void main(void) {",
-    "  vec3 vColor = texture2D(colorRamp, vec2(vRampT, 0.5)).rgb;",
-    "  gl_FragColor = vec4(vColor, alpha);",
-    "}",
-    sep = "\n"
-  )
+  heatmap_fragment_shader()
 }

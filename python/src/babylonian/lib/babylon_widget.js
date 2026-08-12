@@ -6,12 +6,20 @@ HTMLWidgets.widget({
 
   factory: function(el, width, height) {
 
-    // Create a canvas element
-    var canvas = document.createElement("canvas");
-    canvas.width = width;
-    canvas.height = height;
-    el.appendChild(canvas);
+    // Create a canvas element (replaced on each engine boot/sleep cycle)
+    var canvas = null;
+    var _canvasWidth = width;
+    var _canvasHeight = height;
     el.style.position = "relative";
+
+    function _createCanvas() {
+      if (canvas) canvas.remove();
+      canvas = document.createElement("canvas");
+      canvas.width = _canvasWidth;
+      canvas.height = _canvasHeight;
+      el.insertBefore(canvas, el.firstChild);
+    }
+    _createCanvas();
 
     // -- Deferred engine creation --
     // Browsers cap active WebGL contexts at ~16.  When a page has many
@@ -25,6 +33,7 @@ HTMLWidgets.widget({
     var defaultLights = null;
     var _engineReady = false;
     var _pendingRenderValue = null;
+    var _lastRenderPayload = null;
 
     var defaultSceneBackground = new BABYLON.Color4(0.98, 0.98, 0.98, 1);
 
@@ -42,6 +51,8 @@ HTMLWidgets.widget({
     function _bootEngine() {
       if (_engineReady) return;
       _engineReady = true;
+
+      if (!canvas) _createCanvas();
 
       engine = new BABYLON.Engine(canvas, true, {
         preserveDrawingBuffer: true,
@@ -71,6 +82,7 @@ HTMLWidgets.widget({
       _startRenderLoop();
 
       window.addEventListener("resize", function () {
+        if (!engine) return;
         engine.resize();
         updateAxisLabels();
         renderScaleBar(currentSceneBounds, currentSceneOptions);
@@ -85,18 +97,35 @@ HTMLWidgets.widget({
         var payload = _pendingRenderValue;
         _pendingRenderValue = null;
         _widgetInstance.renderValue(payload);
+      } else if (_lastRenderPayload) {
+        _widgetInstance.renderValue(_lastRenderPayload);
       }
     }
 
-    // Visibility observer — boot engine on first intersection
+    function _sleepEngine() {
+      if (!_engineReady) return;
+      transportState.playing = false;
+      clearManagedScene();
+      if (engine) { engine.stopRenderLoop(); }
+      if (scene) { scene.dispose(); scene = null; }
+      if (engine) { engine.dispose(); engine = null; }
+      camera = null;
+      defaultLights = null;
+      _engineReady = false;
+      if (canvas) { canvas.remove(); canvas = null; }
+    }
+
+    // Visibility observer — boot engine when visible, dispose when hidden
     if (typeof IntersectionObserver !== "undefined") {
-      var _bootObserver = new IntersectionObserver(function(entries) {
-        if (entries[0].isIntersecting) {
-          _bootObserver.disconnect();
+      var _visObserver = new IntersectionObserver(function(entries) {
+        var entry = entries[entries.length - 1];
+        if (entry.isIntersecting) {
           _bootEngine();
+        } else if (_engineReady) {
+          _sleepEngine();
         }
       }, { threshold: 0, rootMargin: "200px" });
-      _bootObserver.observe(el);
+      _visObserver.observe(el);
     } else {
       // Fallback for environments without IntersectionObserver
       _bootEngine();
@@ -151,6 +180,16 @@ HTMLWidgets.widget({
       playBtn: null,
       slider: null,
       label: null
+    };
+
+    // -- Image stack (DICOM) state --
+    var imageStackState = {
+      stacks: [],         // one entry per image_stack3d primitive
+      currentSlice: 0,
+      currentPhase: 0,
+      sliceSlider: null,
+      sliceLabel: null,
+      clipObservers: []   // {mesh, before, after} for clip plane
     };
 
     var legendLayer = document.createElement("div");
@@ -763,6 +802,310 @@ HTMLWidgets.widget({
         }
       });
       transportState.progress = p;
+
+      // Sync image stack phase when morph sequence progresses
+      if (imageStackState.stacks.length > 0) {
+        var imgN = imageStackState.stacks[0].numPhases;
+        if (imgN > 1) {
+          var imgPhase = Math.min(Math.floor(p * imgN), imgN - 1);
+          if (imgPhase !== imageStackState.currentPhase) {
+            updateImageStackPhase(imgPhase);
+          }
+        }
+      }
+    }
+
+    // -- Image stack (DICOM overlay) rendering --
+
+    function clearImageStackState() {
+      imageStackState.clipObservers.forEach(function(obs) {
+        if (obs.mesh && obs.before) obs.mesh.onBeforeRenderObservable.remove(obs.before);
+        if (obs.mesh && obs.after) obs.mesh.onAfterRenderObservable.remove(obs.after);
+      });
+      imageStackState.stacks = [];
+      imageStackState.currentSlice = 0;
+      imageStackState.currentPhase = 0;
+      imageStackState.sliceSlider = null;
+      imageStackState.sliceLabel = null;
+      imageStackState.clipObservers = [];
+    }
+
+    function createImageStackPlane(sliceDef, stackName, sliceIdx) {
+      var ps = sliceDef.pixel_spacing || [1, 1];
+      var planeWidth = sliceDef.columns * ps[1];
+      var planeHeight = sliceDef.rows * ps[0];
+      var planeMesh = registerNode(BABYLON.MeshBuilder.CreatePlane(
+        stackName + "-slice-" + sliceIdx,
+        { width: planeWidth, height: planeHeight },
+        scene
+      ));
+
+      // Position from DICOM ImagePositionPatient — that's the top-left corner,
+      // so offset to center of the plane.
+      var pos = sliceDef.position;
+      var rd = sliceDef.row_direction;
+      var cd = sliceDef.col_direction;
+      var cx = pos[0] + rd[0] * planeWidth * 0.5 + cd[0] * planeHeight * 0.5;
+      var cy = pos[1] + rd[1] * planeWidth * 0.5 + cd[1] * planeHeight * 0.5;
+      var cz = pos[2] + rd[2] * planeWidth * 0.5 + cd[2] * planeHeight * 0.5;
+      planeMesh.position = new BABYLON.Vector3(cx, cy, cz);
+
+      // Build rotation from row/col/normal directions.
+      // BabylonJS CreatePlane local frame: width along X, height along Y.
+      // We want local X → row_direction, local Y → col_direction, local Z → normal.
+      // BabylonJS v*M convention: rows of M are the target basis vectors.
+      var rowVec = new BABYLON.Vector3(rd[0], rd[1], rd[2]);
+      var colVec = new BABYLON.Vector3(cd[0], cd[1], cd[2]);
+      var normVec = BABYLON.Vector3.Cross(rowVec, colVec);
+      normVec.normalize();
+      var rotMatrix = BABYLON.Matrix.FromValues(
+        rowVec.x, rowVec.y, rowVec.z, 0,
+        colVec.x, colVec.y, colVec.z, 0,
+        normVec.x, normVec.y, normVec.z, 0,
+        0, 0, 0, 1
+      );
+      planeMesh.rotationQuaternion = BABYLON.Quaternion.FromRotationMatrix(rotMatrix);
+
+      return planeMesh;
+    }
+
+    function loadImageTexture(dataUri, texName) {
+      // Load base64 data URI as a BabylonJS texture
+      var tex = registerTexture(new BABYLON.Texture(
+        dataUri, scene, false, true, BABYLON.Texture.BILINEAR_SAMPLINGMODE
+      ));
+      tex.name = texName;
+      return tex;
+    }
+
+    function renderImageStack(primitive, primIdx) {
+      var stackName = primitive.name || ("image_stack3d_" + primIdx);
+      var numSlices = primitive.num_slices || primitive.slices.length;
+      var numPhases = primitive.num_phases || 1;
+      var opacity = primitive.opacity !== undefined ? primitive.opacity : 1.0;
+
+      var stackEntry = {
+        primitive: primitive,
+        planes: [],
+        textures: [],       // textures[slice][phase]
+        contourLines: [],    // contourLines[phase][slice] → BABYLON.Mesh or null
+        numSlices: numSlices,
+        numPhases: numPhases
+      };
+
+      // Create planes and textures for each slice
+      for (var si = 0; si < numSlices; si++) {
+        var sliceDef = primitive.slices[si];
+        var planeMesh = createImageStackPlane(sliceDef, stackName, si);
+
+        // Unlit material
+        var mat = registerMaterial(new BABYLON.StandardMaterial(stackName + "-mat-" + si, scene));
+        mat.disableLighting = true;
+        mat.backFaceCulling = false;
+        mat.alpha = opacity;
+
+        // Load all phase textures for this slice
+        var sliceTextures = [];
+        for (var pi = 0; pi < numPhases; pi++) {
+          var dataUri = sliceDef.images[pi];
+          if (dataUri) {
+            var tex = loadImageTexture(dataUri, stackName + "-tex-s" + si + "-p" + pi);
+            sliceTextures.push(tex);
+          } else {
+            sliceTextures.push(null);
+          }
+        }
+
+        // Set initial texture (phase 0)
+        if (sliceTextures[0]) {
+          mat.emissiveTexture = sliceTextures[0];
+        }
+        planeMesh.material = mat;
+
+        // Only first slice visible initially
+        planeMesh.isVisible = (si === 0);
+
+        stackEntry.planes.push(planeMesh);
+        stackEntry.textures.push(sliceTextures);
+      }
+
+      // Create contour lines if provided
+      if (primitive.contours) {
+        var contourColors = primitive.contour_colors || {};
+        var contourNames = Object.keys(primitive.contours);
+        for (var ci = 0; ci < contourNames.length; ci++) {
+          var cName = contourNames[ci];
+          var cColor = contourColors[cName] || "#ffffff";
+          var cData = primitive.contours[cName];  // [phase][slice]
+          for (var cpi = 0; cpi < cData.length; cpi++) {
+            if (!stackEntry.contourLines[cpi]) {
+              stackEntry.contourLines[cpi] = [];
+            }
+            for (var csi = 0; csi < (cData[cpi] ? cData[cpi].length : 0); csi++) {
+              if (!stackEntry.contourLines[cpi][csi]) {
+                stackEntry.contourLines[cpi][csi] = [];
+              }
+              var pts = cData[cpi][csi];
+              if (pts && pts.length >= 2) {
+                var points = pts.map(function(p) {
+                  return new BABYLON.Vector3(p[0], p[1], p[2]);
+                });
+                var contourMesh = registerNode(BABYLON.MeshBuilder.CreateLines(
+                  stackName + "-contour-" + cName + "-p" + cpi + "-s" + csi,
+                  { points: points },
+                  scene
+                ));
+                var c3 = BABYLON.Color3.FromHexString(cColor);
+                contourMesh.color = c3;
+                contourMesh.isVisible = (cpi === 0 && csi === 0);
+                stackEntry.contourLines[cpi][csi].push(contourMesh);
+              }
+            }
+          }
+        }
+      }
+
+      imageStackState.stacks.push(stackEntry);
+    }
+
+    function updateImageStackSlice(sliceIndex) {
+      var oldSlice = imageStackState.currentSlice;
+      imageStackState.currentSlice = sliceIndex;
+      var phase = imageStackState.currentPhase;
+
+      imageStackState.stacks.forEach(function(stack) {
+        // Toggle plane visibility
+        if (stack.planes[oldSlice]) stack.planes[oldSlice].isVisible = false;
+        if (stack.planes[sliceIndex]) stack.planes[sliceIndex].isVisible = true;
+
+        // Swap texture to current phase
+        if (stack.textures[sliceIndex] && stack.textures[sliceIndex][phase]) {
+          stack.planes[sliceIndex].material.emissiveTexture = stack.textures[sliceIndex][phase];
+        }
+
+        // Toggle contours
+        if (stack.contourLines[phase]) {
+          if (stack.contourLines[phase][oldSlice]) {
+            stack.contourLines[phase][oldSlice].forEach(function(m) { m.isVisible = false; });
+          }
+          if (stack.contourLines[phase][sliceIndex]) {
+            stack.contourLines[phase][sliceIndex].forEach(function(m) { m.isVisible = true; });
+          }
+        }
+      });
+
+      // Update clip plane for all managed meshes
+      updateImageStackClipPlane(sliceIndex);
+    }
+
+    function updateImageStackPhase(phaseIndex) {
+      var oldPhase = imageStackState.currentPhase;
+      imageStackState.currentPhase = phaseIndex;
+      var sliceIdx = imageStackState.currentSlice;
+
+      imageStackState.stacks.forEach(function(stack) {
+        // Swap texture on the visible slice
+        if (stack.textures[sliceIdx] && stack.textures[sliceIdx][phaseIndex]) {
+          stack.planes[sliceIdx].material.emissiveTexture = stack.textures[sliceIdx][phaseIndex];
+        }
+
+        // Toggle contours
+        if (stack.contourLines[oldPhase] && stack.contourLines[oldPhase][sliceIdx]) {
+          stack.contourLines[oldPhase][sliceIdx].forEach(function(m) { m.isVisible = false; });
+        }
+        if (stack.contourLines[phaseIndex] && stack.contourLines[phaseIndex][sliceIdx]) {
+          stack.contourLines[phaseIndex][sliceIdx].forEach(function(m) { m.isVisible = true; });
+        }
+      });
+    }
+
+    function updateImageStackClipPlane(sliceIndex) {
+      // Remove old clip observers
+      imageStackState.clipObservers.forEach(function(obs) {
+        if (obs.mesh && obs.before) obs.mesh.onBeforeRenderObservable.remove(obs.before);
+        if (obs.mesh && obs.after) obs.mesh.onAfterRenderObservable.remove(obs.after);
+      });
+      imageStackState.clipObservers = [];
+
+      // Only clip if at least one stack has clip_meshes enabled
+      var clipStack = null;
+      for (var si = 0; si < imageStackState.stacks.length; si++) {
+        if (imageStackState.stacks[si].primitive.clip_meshes) {
+          clipStack = imageStackState.stacks[si];
+          break;
+        }
+      }
+      if (!clipStack) return;
+
+      var sliceDef = clipStack.primitive.slices[sliceIndex];
+      if (!sliceDef) return;
+
+      var n = sliceDef.plane_normal;
+      var d = sliceDef.plane_d;
+      var clipPlane = new BABYLON.Plane(n[0], n[1], n[2], d);
+
+      // Clip all managed mesh nodes (not image planes or contour lines)
+      managedNodes.forEach(function(node) {
+        if (!node || !node.onBeforeRenderObservable) return;
+        // Skip image stack planes and contour lines
+        if (node.name && (node.name.indexOf("-slice-") >= 0 || node.name.indexOf("-contour-") >= 0)) return;
+        if (!(node instanceof BABYLON.Mesh) && !(node instanceof BABYLON.InstancedMesh)) return;
+
+        var before = node.onBeforeRenderObservable.add(function() {
+          scene.clipPlane = clipPlane;
+        });
+        var after = node.onAfterRenderObservable.add(function() {
+          scene.clipPlane = null;
+        });
+        imageStackState.clipObservers.push({ mesh: node, before: before, after: after });
+      });
+    }
+
+    function initImageStackSlider(totalSlices) {
+      // Add slice slider row to transport bar
+      var sliceRow = document.createElement("div");
+      sliceRow.style.display = "flex";
+      sliceRow.style.alignItems = "center";
+      sliceRow.style.gap = "8px";
+      sliceRow.style.marginTop = "4px";
+
+      var sliceIcon = document.createElement("span");
+      sliceIcon.textContent = "Slice";
+      sliceIcon.style.flexShrink = "0";
+      sliceIcon.style.color = "#64748b";
+      sliceIcon.style.fontWeight = "500";
+      sliceIcon.style.minWidth = "36px";
+
+      var sliceSlider = document.createElement("input");
+      sliceSlider.type = "range";
+      sliceSlider.min = "0";
+      sliceSlider.max = String(totalSlices - 1);
+      sliceSlider.step = "1";
+      sliceSlider.value = "0";
+      sliceSlider.style.flex = "1";
+      sliceSlider.style.margin = "0";
+
+      var sliceLabel = document.createElement("span");
+      sliceLabel.style.minWidth = "48px";
+      sliceLabel.style.textAlign = "right";
+      sliceLabel.style.color = "#334155";
+      sliceLabel.style.flexShrink = "0";
+      sliceLabel.textContent = "1 / " + totalSlices;
+
+      sliceSlider.addEventListener("input", function() {
+        var val = Number(sliceSlider.value);
+        updateImageStackSlice(val);
+        sliceLabel.textContent = (val + 1) + " / " + totalSlices;
+      });
+
+      sliceRow.appendChild(sliceIcon);
+      sliceRow.appendChild(sliceSlider);
+      sliceRow.appendChild(sliceLabel);
+      transportLayer.appendChild(sliceRow);
+      transportLayer.style.display = "block";
+
+      imageStackState.sliceSlider = sliceSlider;
+      imageStackState.sliceLabel = sliceLabel;
     }
 
     function initTransportPlayback(animConfig, objects, editableTargets) {
@@ -790,15 +1133,6 @@ HTMLWidgets.widget({
           }
         }
       }
-
-      console.log("[babylonian] initTransportPlayback: editableTargets.length =", editableTargets.length,
-        "matched =", matched.length, "mesh_target =", meshTarget);
-      matched.forEach(function(m, idx) {
-        var mgr = m.meshNode.morphTargetManager;
-        console.log("[babylonian]   target[" + idx + "] name=" + (m.meshNode.name || "?") +
-          " numTargets=" + (mgr ? mgr.numTargets : "NO_MGR") +
-          " morph_sequence=" + JSON.stringify(m.primitive.morph_sequence));
-      });
 
       if (!matched.length) {
         console.warn("[babylonian] No morph sequence meshes matched — transport bar will not appear.");
@@ -2169,6 +2503,7 @@ HTMLWidgets.widget({
       clearHeatmapLegend();
       clearScaleBar();
       clearClipping();
+      clearImageStackState();
       disposeCollection(managedNodes);
       disposeCollection(managedLights);
       disposeCollection(managedShadowGenerators);
@@ -2449,21 +2784,69 @@ HTMLWidgets.widget({
       var minValue = legend.diff_min;
       var maxValue = legend.diff_max;
       var midValue = (minValue + maxValue) / 2;
-      var gradient = "linear-gradient(90deg, " + colorramp.map(function(color, index) {
-        var stop = colorramp.length === 1 ? 0 : (index / (colorramp.length - 1)) * 100;
-        return color + " " + stop + "%";
-      }).join(", ") + ")";
+      var vertical = String(legend.orientation || "horizontal").toLowerCase() === "vertical";
+
+      // CSS gradients run top->bottom at 0deg's complement, so a vertical bar
+      // needs "to top" for the ramp's first colour to sit at the low end,
+      // matching the labels which read bottom = min.
+      var gradient = "linear-gradient(" + (vertical ? "to top" : "90deg") + ", " +
+        colorramp.map(function(color, index) {
+          var stop = colorramp.length === 1 ? 0 : (index / (colorramp.length - 1)) * 100;
+          return color + " " + stop + "%";
+        }).join(", ") + ")";
+
+      applyLegendPosition(legend.position);
+
+      var header =
+        "<div style='font-weight:700; margin-bottom:6px;'>" + (legend.title || "Difference Scale") + "</div>" +
+        "<div style='margin-bottom:8px; color:#475569;'>" + (legend.subtitle || "Signed displacement") + "</div>";
+
+      var body;
+      if (vertical) {
+        // bar and labels side by side; labels top-to-bottom are max, mid, min
+        body =
+          "<div style='display:flex; gap:8px; align-items:stretch;'>" +
+            "<div style='width:18px; height:160px; border-radius:999px; " +
+              "border:1px solid rgba(15,23,42,0.15); background:" + gradient + ";'></div>" +
+            "<div style='display:flex; flex-direction:column; justify-content:space-between; color:#334155;'>" +
+              "<span>" + formatRNumber(maxValue) + "</span>" +
+              "<span>" + formatRNumber(midValue) + "</span>" +
+              "<span>" + formatRNumber(minValue) + "</span>" +
+            "</div>" +
+          "</div>";
+        legendLayer.style.minWidth = "";
+      } else {
+        body =
+          "<div style='height:18px; border-radius:999px; border:1px solid rgba(15,23,42,0.15); background:" + gradient + ";'></div>" +
+          "<div style='display:flex; justify-content:space-between; gap:12px; margin-top:6px; color:#334155;'>" +
+            "<span>" + formatRNumber(minValue) + "</span>" +
+            "<span>" + formatRNumber(midValue) + "</span>" +
+            "<span>" + formatRNumber(maxValue) + "</span>" +
+          "</div>";
+        legendLayer.style.minWidth = "220px";
+      }
 
       legendLayer.style.display = "block";
-      legendLayer.innerHTML =
-        "<div style='font-weight:700; margin-bottom:6px;'>" + (legend.title || "Difference Scale") + "</div>" +
-        "<div style='margin-bottom:8px; color:#475569;'>" + (legend.subtitle || "Signed displacement") + "</div>" +
-        "<div style='height:18px; border-radius:999px; border:1px solid rgba(15,23,42,0.15); background:" + gradient + ";'></div>" +
-        "<div style='display:flex; justify-content:space-between; gap:12px; margin-top:6px; color:#334155;'>" +
-        "<span>" + formatRNumber(minValue) + "</span>" +
-        "<span>" + formatRNumber(midValue) + "</span>" +
-        "<span>" + formatRNumber(maxValue) + "</span>" +
-        "</div>";
+      legendLayer.innerHTML = header + body;
+    }
+
+    // Corner placement for the legend overlay. Accepts the same corner names as
+    // the scale bar ("topright" default), or a numeric [x, y] pair in pixels
+    // measured from the top-left of the canvas.
+    function applyLegendPosition(position) {
+      var s = legendLayer.style;
+      s.top = s.right = s.bottom = s.left = "";
+      if (position && typeof position === "object" && position.length >= 2) {
+        s.left = Number(position[0]) + "px";
+        s.top = Number(position[1]) + "px";
+        return;
+      }
+      switch (String(position || "topright").toLowerCase()) {
+        case "topleft":     s.top = "12px";    s.left = "12px";  break;
+        case "bottomleft":  s.bottom = "12px"; s.left = "12px";  break;
+        case "bottomright": s.bottom = "12px"; s.right = "12px"; break;
+        default:            s.top = "12px";    s.right = "12px"; break;  // topright
+      }
     }
 
     function currentPar3dState() {
@@ -6523,6 +6906,7 @@ HTMLWidgets.widget({
     var _widgetInstance = {
 
       renderValue: function(x) {
+        _lastRenderPayload = x;
         // If engine not yet created, stash payload for _bootEngine to apply
         if (!_engineReady) {
           _pendingRenderValue = x;
@@ -6716,6 +7100,9 @@ HTMLWidgets.widget({
             scheduleFrame();
           } else if (primitive.type === "text3d") {
             scheduleFrame();
+          } else if (primitive.type === "image_stack3d") {
+            renderImageStack(primitive, i);
+            scheduleFrame();
           } else if (primitive.type === "mesh" || primitive.type === "asset3d") {
             pendingImports += 1;
             loadImportedAsset(primitive, name, interaction, editableTargets, function(importedMeshes) {
@@ -6756,13 +7143,26 @@ HTMLWidgets.widget({
           initTransportPlayback(animConfig, objects, editableTargets);
         }
 
+        // Initialize slice slider if any image stacks were rendered
+        if (imageStackState.stacks.length > 0) {
+          var totalSlices = imageStackState.stacks[0].numSlices;
+          initImageStackSlider(totalSlices);
+          // Apply initial clip plane
+          if (imageStackState.stacks[0].primitive.clip_meshes) {
+            updateImageStackClipPlane(0);
+          }
+        }
+
       },
 
       resize: function(width, height) {
 
-        // Resize the canvas
-        canvas.width = width;
-        canvas.height = height;
+        _canvasWidth = width;
+        _canvasHeight = height;
+        if (canvas) {
+          canvas.width = width;
+          canvas.height = height;
+        }
         if (engine) engine.resize();
 
       }

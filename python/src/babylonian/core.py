@@ -993,6 +993,32 @@ class Scene:
     ) -> "Scene":
         return self.add(text3d(x, y=y, z=z, texts=texts, color=color, cex=cex))
 
+    def add_image_stack(
+        self,
+        dicom_dir: str | Path,
+        *,
+        window_center: float | None = None,
+        window_width: float | None = None,
+        name: str | None = None,
+        opacity: float = 1.0,
+        clip_meshes: bool = True,
+        contours: dict | None = None,
+        contour_colors: dict | None = None,
+    ) -> "Scene":
+        from .dicom import image_stack3d as _image_stack3d
+        return self.add(
+            _image_stack3d(
+                dicom_dir,
+                window_center=window_center,
+                window_width=window_width,
+                name=name,
+                opacity=opacity,
+                clip_meshes=clip_meshes,
+                contours=contours,
+                contour_colors=contour_colors,
+            )
+        )
+
     def add_plane(
         self,
         coefficients: Sequence[float],
@@ -3104,53 +3130,20 @@ def morph_sequence3d(
     return mesh
 
 
-def _displacement_heatmap_vertex_shader(signed: bool = False) -> str:
-    if signed:
-        # Signed mode: normal.x carries the signed projection onto surface
-        # normal.  Negative = inward, positive = outward.
-        return "\n".join([
-            "precision highp float;",
-            "attribute vec3 position;",
-            "attribute vec3 normal;",
-            "uniform mat4 worldViewProjection;",
-            "uniform float diffMin;",
-            "uniform float diffMax;",
-            "varying float vRampT;",
-            "void main(void) {",
-            "  float signedVal = normal.x;",
-            "  float diffSpan = max(diffMax - diffMin, 0.000001);",
-            "  vRampT = clamp((signedVal - diffMin) / diffSpan, 0.0, 1.0);",
-            "  gl_Position = worldViewProjection * vec4(position, 1.0);",
-            "}",
-        ])
-    return "\n".join([
-        "precision highp float;",
-        "attribute vec3 position;",
-        "attribute vec3 normal;",
-        "uniform mat4 worldViewProjection;",
-        "uniform float diffMin;",
-        "uniform float diffMax;",
-        "varying float vRampT;",
-        "void main(void) {",
-        "  float mag = normal.x;",
-        "  float diffSpan = max(diffMax - diffMin, 0.000001);",
-        "  vRampT = clamp((mag - diffMin) / diffSpan, 0.0, 1.0);",
-        "  gl_Position = worldViewProjection * vec4(position, 1.0);",
-        "}",
-    ])
+def _read_glsl(name: str) -> str:
+    """Read a GLSL shader file from the package's glsl/ directory."""
+    from pathlib import Path
+
+    glsl_dir = Path(__file__).parent / "glsl"
+    return (glsl_dir / name).read_text()
 
 
-def _displacement_heatmap_fragment_shader() -> str:
-    return "\n".join([
-        "precision highp float;",
-        "uniform float alpha;",
-        "uniform sampler2D colorRamp;",
-        "varying float vRampT;",
-        "void main(void) {",
-        "  vec3 vColor = texture2D(colorRamp, vec2(vRampT, 0.5)).rgb;",
-        "  gl_FragColor = vec4(vColor, alpha);",
-        "}",
-    ])
+def _heatmap_vertex_shader() -> str:
+    return _read_glsl("heatmap.vert")
+
+
+def _heatmap_fragment_shader() -> str:
+    return _read_glsl("heatmap.frag")
 
 
 def _compute_vertex_normals(
@@ -3250,6 +3243,22 @@ def _map_values_to_colors(
     return result
 
 
+def _normalize_legend_orientation(orientation: str) -> str:
+    """Validate the on-canvas colour-bar orientation.
+
+    Mirrors R's match.arg(): an unknown value is an error rather than a silent
+    fallback, so a typo cannot quietly render a horizontal bar when a vertical
+    one was asked for.
+    """
+    value = str(orientation).lower()
+    if value not in ("horizontal", "vertical"):
+        raise ValueError(
+            "legend_orientation must be 'horizontal' or 'vertical', "
+            f"got {orientation!r}"
+        )
+    return value
+
+
 def mesh_dist3d(
     reference: Any,
     target: Any = None,
@@ -3261,6 +3270,8 @@ def mesh_dist3d(
     displace: bool | float = False,
     wireframe: bool = False,
     name: str | None = None,
+    legend_orientation: str = "horizontal",
+    legend_position: Any = "topright",
 ) -> dict[str, Any] | list[dict[str, Any]]:
     """Visualize per-vertex mesh differences as a heatmap.
 
@@ -3351,19 +3362,26 @@ def mesh_dist3d(
         abs_max = max(float(np.max(np.abs(signed_distances))), 1e-6)
         limits = (-abs_max, abs_max)
 
-    # Build the mesh with custom vertex attributes
+    # Encode the signed scalar in the normal channel as (val, 0, 0) per vertex
+    # so the unified heatmap shader can read it from normal.x.
     colors_list = [str(c) for c in colorramp]
+    encoded_normals: list[float] = []
+    for s in signed_distances:
+        encoded_normals.extend([float(s), 0.0, 0.0])
+
     mesh = deepcopy(ref)
     mesh["name"] = name or ref.get("name", "meshDist")
+    mesh["normals"] = encoded_normals
     mesh["material"] = shader_material3d(
         name="comparisonHeatmap",
-        vertex=_comparison_heatmap_vertex_shader(),
-        fragment=_comparison_heatmap_fragment_shader(),
-        attributes=["position", "referenceNormal", "comparisonPosition"],
+        vertex=_heatmap_vertex_shader(),
+        fragment=_heatmap_fragment_shader(),
+        attributes=["position", "normal"],
         uniforms={
             "diffMin": float(limits[0]),
             "diffMax": float(limits[1]),
             "alpha": float(alpha),
+            "useLighting": 0.0,
         },
         textures={
             "colorRamp": {
@@ -3376,16 +3394,6 @@ def mesh_dist3d(
         alpha=alpha,
         backface_culling=False,
     )
-    mesh["vertex_attributes"] = {
-        "comparisonPosition": {
-            "data": target_vertices.ravel().tolist(),
-            "size": 3,
-        },
-        "referenceNormal": {
-            "data": ref_normals.ravel().tolist(),
-            "size": 3,
-        },
-    }
     if wireframe:
         mesh["wireframe"] = True
 
@@ -3395,6 +3403,8 @@ def mesh_dist3d(
         "colorramp": colors_list,
         "diff_min": float(limits[0]),
         "diff_max": float(limits[1]),
+        "orientation": _normalize_legend_orientation(legend_orientation),
+        "position": legend_position,
     }
 
     # Displacement vectors overlay
@@ -3436,39 +3446,11 @@ def mesh_dist3d(
 
 
 def _comparison_heatmap_vertex_shader() -> str:
-    return "\n".join([
-        "precision highp float;",
-        "attribute vec3 position;",
-        "attribute vec3 referenceNormal;",
-        "attribute vec3 comparisonPosition;",
-        "uniform mat4 worldViewProjection;",
-        "uniform float diffMin;",
-        "uniform float diffMax;",
-        "varying float vRampT;",
-        "varying float vLight;",
-        "void main(void) {",
-        "  vec3 normalDir = normalize(referenceNormal);",
-        "  float diffValue = dot(comparisonPosition - position, referenceNormal);",
-        "  float diffSpan = max(diffMax - diffMin, 0.000001);",
-        "  vRampT = clamp((diffValue - diffMin) / diffSpan, 0.0, 1.0);",
-        "  vLight = 0.4 + 0.6 * abs(dot(normalDir, normalize(vec3(0.35, 0.8, 0.45))));",
-        "  gl_Position = worldViewProjection * vec4(position, 1.0);",
-        "}",
-    ])
+    return _heatmap_vertex_shader()
 
 
 def _comparison_heatmap_fragment_shader() -> str:
-    return "\n".join([
-        "precision highp float;",
-        "uniform float alpha;",
-        "uniform sampler2D colorRamp;",
-        "varying float vRampT;",
-        "varying float vLight;",
-        "void main(void) {",
-        "  vec3 vColor = texture2D(colorRamp, vec2(vRampT, 0.5)).rgb;",
-        "  gl_FragColor = vec4(vColor * vLight, alpha);",
-        "}",
-    ])
+    return _heatmap_fragment_shader()
 
 
 def _compute_projection_dirs(
@@ -3666,6 +3648,8 @@ def displacement_heatmap3d(
     wireframe: bool = False,
     displace: bool | float = False,
     signed: bool | str = False,
+    legend_orientation: str = "horizontal",
+    legend_position: Any = "topright",
 ) -> dict[str, Any] | list[dict[str, Any]]:
     """Build an animated heatmap mesh that shows per-vertex displacement.
 
@@ -3887,13 +3871,14 @@ def displacement_heatmap3d(
     colors_list = [str(c) for c in colorramp]
     seq_mesh["material"] = shader_material3d(
         name="displacementHeatmap",
-        vertex=_displacement_heatmap_vertex_shader(signed=is_signed),
-        fragment=_displacement_heatmap_fragment_shader(),
+        vertex=_heatmap_vertex_shader(),
+        fragment=_heatmap_fragment_shader(),
         attributes=["position", "normal"],
         uniforms={
             "diffMin": float(limits[0]),
             "diffMax": float(limits[1]),
             "alpha": float(alpha),
+            "useLighting": 0.0,
         },
         textures={
             "colorRamp": {
@@ -3922,6 +3907,8 @@ def displacement_heatmap3d(
         "colorramp": colors_list,
         "diff_min": float(limits[0]),
         "diff_max": float(limits[1]),
+        "orientation": _normalize_legend_orientation(legend_orientation),
+        "position": legend_position,
     }
 
     # Displacement vectors overlay
@@ -4019,13 +4006,14 @@ def displacement_heatmap3d(
         # uses primitive.material and skips legacyMaterialSpec().
         vec_shader = shader_material3d(
             name="vectorHeatmap",
-            vertex=_displacement_heatmap_vertex_shader(signed=is_signed),
-            fragment=_displacement_heatmap_fragment_shader(),
+            vertex=_heatmap_vertex_shader(),
+            fragment=_heatmap_fragment_shader(),
             attributes=["position", "normal"],
             uniforms={
                 "diffMin": float(limits[0]),
                 "diffMax": float(limits[1]),
                 "alpha": 1.0,
+                "useLighting": 0.0,
             },
             textures={
                 "colorRamp": {
