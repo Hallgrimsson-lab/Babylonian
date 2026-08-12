@@ -408,8 +408,42 @@ HTMLWidgets.widget({
           }
 
           applySyncedCameraState(normalizedState);
+        },
+        applyAnimationState: function(state) {
+          if (!state || !transportState.config) return;
+          _applyingAnimSync = true;
+          applySequenceProgress(state.progress);
+          transportState.playing = state.playing;
+          if (transportState.slider) transportState.slider.value = String(transportState.progress);
+          if (transportState.label) {
+            var N = transportState.config.num_segments;
+            var phase = Math.min(Math.floor(transportState.progress * N) + 1, N + 1);
+            transportState.label.textContent = phase + " / " + (N + 1);
+          }
+          if (transportState.playBtn) {
+            transportState.playBtn.textContent = state.playing ? "❚❚" : "▶";
+          }
+          transportState.lastTimestamp = null;
+          _applyingAnimSync = false;
         }
       };
+    }
+
+    var _applyingAnimSync = false;
+
+    function broadcastAnimationState() {
+      if (!currentSyncConfig || !currentSyncConfig.group || _applyingAnimSync) return;
+      var hub = getSyncHub();
+      var group = hub.groups[currentSyncConfig.group];
+      if (!group || !group.members) return;
+      var payload = { progress: transportState.progress, playing: transportState.playing };
+      Object.keys(group.members).forEach(function(memberId) {
+        if (memberId === widgetInstanceId) return;
+        var member = group.members[memberId];
+        if (member && typeof member.applyAnimationState === "function") {
+          member.applyAnimationState(payload);
+        }
+      });
     }
 
     function pushShinyInputValue(id, value) {
@@ -1226,6 +1260,7 @@ HTMLWidgets.widget({
         if (transportState.playing) {
           transportState.lastTimestamp = null;
         }
+        broadcastAnimationState();
       });
 
       slider.addEventListener("input", function() {
@@ -1235,6 +1270,7 @@ HTMLWidgets.widget({
         transportState.playing = false;
         playBtn.textContent = "▶";
         transportState.lastTimestamp = null;
+        broadcastAnimationState();
       });
 
       row.appendChild(playBtn);
@@ -6887,6 +6923,7 @@ HTMLWidgets.widget({
               var phase = Math.min(Math.floor(transportState.progress * N) + 1, N + 1);
               transportState.label.textContent = phase + " / " + (N + 1);
             }
+            broadcastAnimationState();
           }
           transportState.lastTimestamp = now;
         } else {
