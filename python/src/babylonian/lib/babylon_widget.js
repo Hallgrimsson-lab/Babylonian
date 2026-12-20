@@ -84,6 +84,7 @@ HTMLWidgets.widget({
       window.addEventListener("resize", function () {
         if (!engine) return;
         engine.resize();
+        if (fieldKit) fieldKit.onResize();
         updateAxisLabels();
         renderScaleBar(currentSceneBounds, currentSceneOptions);
         schedulePoseStatePublish();
@@ -181,6 +182,60 @@ HTMLWidgets.widget({
       slider: null,
       label: null
     };
+
+    // -- Field kit (animated field surfaces, playback, views, camera presets) --
+    // The kit is rebuilt with every renderValue / engine boot; its state and the host API
+    // outlive it, so a host page can hold the API before the engine exists.
+    var FieldKitLib = (typeof window !== "undefined" && window.BabylonianFieldKit) || null;
+    var fieldKit = null;
+    var fieldKitState = {hidden: {}, viewClocks: {}};
+    var fieldKitEmitter = FieldKitLib ? FieldKitLib.createEmitter(el) : null;
+    var fieldKitApi = FieldKitLib ? FieldKitLib.createApi(function() { return fieldKit; }, fieldKitState, el, fieldKitEmitter) : null;
+    var fieldKitBridgeInstalled = false;
+    if (fieldKitApi) {
+      el.babylonian = fieldKitApi;
+    }
+
+    function registerFieldKitApi() {
+      if (!fieldKitApi) return;
+      var reg = FieldKitLib.registry();
+      var key = el.id || widgetInstanceId;
+      reg.widgets[key] = fieldKitApi;
+      fieldKitApi.id = key;
+    }
+
+    function disposeFieldKit() {
+      if (fieldKit) {
+        fieldKit.dispose();
+        fieldKit = null;
+      }
+    }
+
+    function createFieldKit(sceneOptions) {
+      if (!FieldKitLib) {
+        console.warn("[Babylonian] fieldkit.js is not loaded; animated surfaces are skipped.");
+        return null;
+      }
+      var kit = new FieldKitLib.FieldKit({
+        BABYLON: BABYLON,
+        scene: scene,
+        engine: engine,
+        camera: camera,
+        container: el,
+        state: fieldKitState,
+        registerNode: registerNode,
+        registerMaterial: registerMaterial,
+        registerTexture: registerTexture,
+        emit: function(name, detail) { fieldKitEmitter.emit(name, detail); }
+      });
+      kit.configure(sceneOptions);
+      registerFieldKitApi();
+      if (!fieldKitBridgeInstalled && sceneOptions && sceneOptions.api && sceneOptions.api.post_message) {
+        FieldKitLib.installMessageBridge(fieldKitApi, fieldKitApi.id, fieldKitEmitter);
+        fieldKitBridgeInstalled = true;
+      }
+      return kit;
+    }
 
     // -- Image stack (DICOM) state --
     var imageStackState = {
@@ -2534,6 +2589,7 @@ HTMLWidgets.widget({
     }
 
     function clearManagedScene() {
+      disposeFieldKit();
       initializeInteraction(null, null);
       clearSceneDecorations();
       clearHeatmapLegend();
@@ -6886,6 +6942,9 @@ HTMLWidgets.widget({
     var _renderFrameCount = 0;
     function _startRenderLoop() {
       engine.runRenderLoop(function () {
+        if (fieldKit) {
+          fieldKit.tick(performance.now());
+        }
         scene.render();
         _renderFrameCount++;
         if (axisLabelState.length) {
@@ -6974,6 +7033,9 @@ HTMLWidgets.widget({
             renderAxes(currentSceneBounds, currentSceneOptions);
             renderTextPrimitives(objects);
             renderSceneTitle(currentSceneOptions);
+            if (fieldKit && fieldKit.finalized) {
+              fieldKit.finalize();
+            }
             if (activeInteractionState && activeInteractionState.mode === "edit_scene3d") {
               syncEditorGizmoState(activeInteractionState);
               updateSceneEditorPanel(activeInteractionState, buildSceneEditorPayload(activeInteractionState));
@@ -6998,9 +7060,25 @@ HTMLWidgets.widget({
         setDefaultLightsEnabled(!hasCustomLights);
         updateHeatmapLegend(heatmapLegendPrimitive);
 
+        if (FieldKitLib && FieldKitLib.FieldKit.sceneUsesKit(currentSceneOptions, objects)) {
+          fieldKit = createFieldKit(currentSceneOptions);
+        }
+
         objects.forEach(function(primitive, i) {
           var name = primitive.type + i;
-          if (primitive.type === "light3d") {
+          if (FieldKitLib && FieldKitLib.FieldKit.isKitPrimitive(primitive)) {
+            if (fieldKit) {
+              try {
+                var kitEntry = fieldKit.addPrimitive(primitive, i);
+                kitEntry.instances.forEach(function(inst) {
+                  if (!primaryMesh && inst.mesh) primaryMesh = inst.mesh;
+                });
+              } catch (kitErr) {
+                console.error("[Babylonian] " + primitive.type + " " + (primitive.name || i) + ":", kitErr);
+              }
+            }
+            scheduleFrame();
+          } else if (primitive.type === "light3d") {
             var sceneLight = createLight(primitive, name);
             registerEditableTarget(
               editableTargets,
@@ -7170,6 +7248,13 @@ HTMLWidgets.widget({
           schedulePoseStatePublish();
         }
 
+        if (fieldKit) {
+          fieldKit.finalize();
+          fieldKit.finalized = true;
+          fieldKitEmitter.emit("ready", fieldKit.phaseDetail(false));
+          FieldKitLib.registry()._ready(fieldKitApi.id, fieldKitApi);
+        }
+
         transportState.config = null;
         transportState.playing = false;
         transportState.targets = [];
@@ -7201,8 +7286,11 @@ HTMLWidgets.widget({
           canvas.height = height;
         }
         if (engine) engine.resize();
+        if (fieldKit) fieldKit.onResize();
 
-      }
+      },
+
+      api: fieldKitApi
 
     };
 

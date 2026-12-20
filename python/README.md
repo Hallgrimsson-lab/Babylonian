@@ -271,6 +271,7 @@ The Python package vendors the BabylonJS engine files and the R widget source in
 - `python/src/babylonian/lib/babylon.js`
 - `python/src/babylonian/lib/babylonjs.loaders.min.js`
 - `python/src/babylonian/lib/babylon_widget.js`
+- `python/src/babylonian/lib/babylonian_fieldkit.js`
 
 Those should stay in sync with the R package sources. Use:
 

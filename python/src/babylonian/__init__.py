@@ -48,6 +48,20 @@ from .core import (
     translate_geometry3d,
     wireframe3d,
 )
+from .fieldkit import (
+    animated_surface3d,
+    band_legend3d,
+    band_ramp3d,
+    camera_preset3d,
+    encode_f32,
+    encode_u32,
+    field_material3d,
+    grid_embed3d,
+    surface_lines3d,
+    surface_material3d,
+    view3d,
+    wide_lines3d,
+)
 from .dicom import (
     compute_contours3d,
     find_cine_series,
@@ -64,6 +78,18 @@ from .interaction import (
 )
 
 __all__ = [
+    "animated_surface3d",
+    "band_legend3d",
+    "band_ramp3d",
+    "camera_preset3d",
+    "encode_f32",
+    "encode_u32",
+    "field_material3d",
+    "grid_embed3d",
+    "surface_lines3d",
+    "surface_material3d",
+    "view3d",
+    "wide_lines3d",
     "BabylonScene",
     "Scene",
     "aha_segments3d",

@@ -115,6 +115,12 @@ extract_scene_dependencies <- function(x, dependencies = list()) {
 }
 
 normalize_scene_object <- function(x) {
+  # field-kit primitives carry their own material spec; pass them through untouched
+  if (inherits(x, "babylon_fieldkit") ||
+      (is.list(x) && is.character(x$type) && x$type %in% c("animated_surface3d", "wide_lines3d"))) {
+    return(unclass(x))
+  }
+
   if (inherits(x, "mesh3d")) {
     return(as_babylon_mesh(x))
   }

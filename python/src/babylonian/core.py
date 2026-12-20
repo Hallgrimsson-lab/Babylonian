@@ -45,7 +45,10 @@ _BABYLON_LOADERS_JS: str = (_LIB_DIR / "babylonjs.loaders.min.js").read_text(enc
 _WIDGET_JS: str = (Path(__file__).with_name("widget.js")).read_text(encoding="utf-8")
 # The R HTMLWidgets babylon.js widget source — widget.js evals this via an
 # HTMLWidgets shim to provide the full rendering engine (editor, gizmos, etc.).
-_BABYLON_WIDGET_JS: str = (_LIB_DIR / "babylon_widget.js").read_text(encoding="utf-8")
+# The field kit (animated field surfaces, playback, views, camera presets) is part of the
+# shared runtime: it defines window.BabylonianFieldKit before the widget factory runs.
+_FIELDKIT_JS: str = (_LIB_DIR / "babylonian_fieldkit.js").read_text(encoding="utf-8")
+_BABYLON_WIDGET_JS: str = _FIELDKIT_JS + "\n;\n" + (_LIB_DIR / "babylon_widget.js").read_text(encoding="utf-8")
 _SNAPSHOT_CAPTURE_JS = _LIB_DIR / "snapshot_capture.js"
 
 
@@ -1515,6 +1518,159 @@ class Scene:
         )
         return self
 
+    # -- field kit: playback, views, camera presets, render (see fieldkit.py) --
+
+    def with_playback(
+        self,
+        n_phases: int,
+        *,
+        fps: float = 12.0,
+        phase: float = 0.0,
+        autoplay: bool = False,
+        loop: bool = True,
+        marks: Optional[Sequence[Any]] = None,
+        transport: Any = True,
+    ) -> "Scene":
+        """One clock for every animated surface: ``n_phases`` frames at ``fps``.
+
+        ``marks`` are named phases (``[(5, "ES"), ...]`` or dicts with ``at`` / ``label``)
+        shown as jump buttons and ticks. ``transport`` shows the play / pause + scrub bar
+        (``False`` to hide, or ``{"position": "top"|"bottom", "overlay": bool, "theme": {...}}``).
+        """
+        n = int(n_phases)
+        if n < 1:
+            raise ValueError("n_phases must be at least 1")
+        clean_marks = []
+        for mark in marks or []:
+            if isinstance(mark, dict):
+                clean_marks.append({"at": float(mark["at"]), "label": str(mark.get("label", mark["at"]))})
+            else:
+                at, label = mark
+                clean_marks.append({"at": float(at), "label": str(label)})
+        playback: dict[str, Any] = {
+            "n_phases": n,
+            "fps": float(fps),
+            "phase": float(phase),
+            "autoplay": bool(autoplay),
+            "loop": bool(loop),
+            "marks": clean_marks,
+            "transport": transport if isinstance(transport, bool) else dict(transport),
+        }
+        self.scene["playback"] = playback
+        return self
+
+    def with_camera_presets(
+        self,
+        presets: dict[str, dict[str, Any]],
+        *,
+        preset: Optional[str] = None,
+        target: Optional[Sequence[float]] = None,
+        distance: Optional[float] = None,
+        fov_deg: Optional[float] = None,
+        near: Optional[float] = None,
+        far: Optional[float] = None,
+        tween_ms: Optional[float] = None,
+        show_presets: bool = True,
+    ) -> "Scene":
+        """Named camera poses (``camera_preset3d``) shared by all views, plus the lens.
+
+        ``preset`` is the starting pose. ``show_presets`` draws a button bar for them.
+        """
+        if preset is not None and preset not in presets:
+            raise ValueError(f"unknown preset {preset!r}")
+        camera: dict[str, Any] = dict(self.scene.get("camera") or {})
+        camera["presets"] = {str(k): dict(v) for k, v in presets.items()}
+        camera["show_presets"] = bool(show_presets)
+        optional = {
+            "preset": preset,
+            "target": [float(c) for c in target] if target is not None else None,
+            "distance": float(distance) if distance is not None else None,
+            "fov_deg": float(fov_deg) if fov_deg is not None else None,
+            "near": float(near) if near is not None else None,
+            "far": float(far) if far is not None else None,
+            "tween_ms": float(tween_ms) if tween_ms is not None else None,
+        }
+        camera.update({k: v for k, v in optional.items() if v is not None})
+        self.scene["camera"] = camera
+        return self
+
+    def with_views(
+        self,
+        *views: dict[str, Any],
+        layout: Optional[Sequence[str]] = None,
+        gap_px: Optional[float] = None,
+    ) -> "Scene":
+        """Several side-by-side views (``view3d``) of this scene with one shared camera.
+
+        ``layout`` picks which views show, in order (default: all). The JS API's
+        ``setLayout`` changes it live, e.g. one view or "compare all three".
+        """
+        names = [str(v["name"]) for v in views]
+        if len(set(names)) != len(names):
+            raise ValueError("view names must be unique")
+        if layout is not None and any(n not in names for n in layout):
+            raise ValueError("layout names a view that does not exist")
+        self.scene["views"] = [dict(v) for v in views]
+        lay: dict[str, Any] = {}
+        if layout is not None:
+            lay["views"] = [str(n) for n in layout]
+        if gap_px is not None:
+            lay["gap_px"] = float(gap_px)
+        if lay:
+            self.scene["layout"] = lay
+        return self
+
+    def with_geometries(self, **geometries: Any) -> "Scene":
+        """Named per-phase vertex sources that several primitives can share by name."""
+        from .fieldkit import _source
+
+        store = dict(self.scene.get("geometries") or {})
+        for name, value in geometries.items():
+            src = _source(value, encode=True, name=name)
+            store[name] = src if isinstance(src, (str, dict)) else {"phases": src}
+        self.scene["geometries"] = store
+        return self
+
+    def with_render(
+        self,
+        *,
+        tone_mapping: str = "aces",
+        exposure: float = 1.0,
+        device_pixel_ratio: Any = "auto",
+        max_device_pixel_ratio: float = 2.0,
+        light_rig: Optional[dict[str, Any]] = None,
+        background: Optional[str] = None,
+        theme: Optional[dict[str, Any]] = None,
+        post_message: bool = False,
+    ) -> "Scene":
+        """Colour pipeline and lights for field-kit primitives.
+
+        ``tone_mapping="aces"`` with sRGB output matches three.js / react-three-fiber
+        defaults; ``"none"`` gives the raw colours. ``light_rig`` is
+        ``{"ambient": {color, intensity}, "hemisphere": {sky, ground, intensity, direction},
+        "directional": [{position, color, intensity}, ...]}`` in three.js units.
+        ``theme`` styles the overlays (background, color, muted, accent, border, track,
+        font). ``post_message`` lets a host page drive the widget with ``postMessage``.
+        """
+        if tone_mapping not in ("aces", "none"):
+            raise ValueError("tone_mapping must be 'aces' or 'none'")
+        render: dict[str, Any] = {
+            "tone_mapping": tone_mapping,
+            "exposure": float(exposure),
+            "device_pixel_ratio": device_pixel_ratio,
+            "max_device_pixel_ratio": float(max_device_pixel_ratio),
+        }
+        if light_rig is not None:
+            render["light_rig"] = deepcopy(light_rig)
+        self.scene["render"] = render
+        if background is not None:
+            self.scene.setdefault("view", {})["bg"] = background
+        if theme is not None:
+            self.scene["theme"] = deepcopy(theme)
+        if post_message:
+            self.scene["api"] = {"post_message": True}
+        return self
+
     def show(
         self,
         *,
@@ -2329,7 +2485,82 @@ def _widget_html(scene: Scene, width: int, height: int, element_id: str) -> str:
 """
 
 
+_KIT_PRIMITIVE_TYPES = {"animated_surface3d", "wide_lines3d"}
+_KIT_SCENE_KEYS = ("playback", "views", "geometries")
+
+
+def _scene_uses_fieldkit(scene: Scene) -> bool:
+    """True when the scene needs the shared JS runtime's field kit.
+
+    Mirrors ``FieldKit.sceneUsesKit`` in fieldkit.js: animated surfaces, wide
+    lines, playback, multiple views, shared geometries or camera presets.
+    """
+    options = scene.scene or {}
+    if any(options.get(key) for key in _KIT_SCENE_KEYS):
+        return True
+    camera = options.get("camera")
+    if isinstance(camera, dict) and camera.get("presets"):
+        return True
+    return any(isinstance(obj, dict) and obj.get("type") in _KIT_PRIMITIVE_TYPES for obj in scene.objects)
+
+
+def _script_safe_json(value: Any) -> str:
+    # Inline JSON must never close the surrounding <script> element.
+    return json.dumps(value, separators=(",", ":")).replace("</", "<\\/")
+
+
+def _shared_runtime_document(scene: Scene, width: int, height: int, element_id: str, *, fill: bool = False) -> str:
+    """Standalone page that runs the same widget runtime as R and anywidget.
+
+    BabylonJS, the loaders, the field kit and inst/htmlwidgets/babylon.js are
+    inlined, so the page works offline. ``fill=True`` sizes the widget to the
+    window (useful for embedding the page in a host iframe).
+    """
+    payload = _script_safe_json(scene.to_payload())
+    bg = ((scene.scene or {}).get("view") or {}).get("bg") or "#12121e"
+    if fill:
+        size_css = "position:fixed;inset:0;width:100vw;height:100vh;"
+    else:
+        size_css = f"width:{int(width)}px;max-width:100%;height:{int(height)}px;position:relative;"
+    shim = (
+        "window.HTMLWidgets=window.HTMLWidgets||{shinyMode:false,widgets:{},"
+        "widget:function(d){this.widgets[d.name]=d;},"
+        "find:function(s){return document.querySelector(s);},"
+        "findAll:function(s){return Array.from(document.querySelectorAll(s));}};"
+    )
+    boot = (
+        "(function(){"
+        f"var el=document.getElementById({json.dumps(element_id)});"
+        f"var payload={payload};"
+        "var def=window.HTMLWidgets.widgets.babylon;"
+        "function size(){return [el.clientWidth||" + str(int(width)) + ",el.clientHeight||" + str(int(height)) + "];}"
+        "var wh=size();var inst=def.factory(el,wh[0],wh[1]);"
+        "inst.renderValue(payload);"
+        "window.addEventListener('resize',function(){var s=size();if(inst.resize){inst.resize(s[0],s[1]);}});"
+        "window.__babylonianInstance=inst;"
+        "})();"
+    )
+    return (
+        "<!doctype html><html><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<title>Babylonian</title>"
+        f"<style>html,body{{margin:0;padding:0;background:{bg};overflow:hidden;}}"
+        f"#{element_id}{{{size_css}}}</style>"
+        "<script>var define=undefined,module=undefined,exports=undefined;</script>"
+        f"<script>{_BABYLON_JS}</script>"
+        f"<script>{_BABYLON_LOADERS_JS}</script>"
+        f"<script>{shim}</script>"
+        f"<script>{_BABYLON_WIDGET_JS.replace('</script', '<\\/script')}</script>"
+        "</head><body>"
+        f"<div id='{element_id}' class='babylon html-widget'></div>"
+        f"<script>{boot}</script>"
+        "</body></html>"
+    )
+
+
 def _standalone_document(scene: Scene, width: int, height: int, element_id: str) -> str:
+    if _scene_uses_fieldkit(scene):
+        return _shared_runtime_document(scene, width, height, element_id)
     # BabylonJS and its loaders are inlined from the local lib/ copies so the
     # widget works without any network access and is never blocked by CSP.
     return (
