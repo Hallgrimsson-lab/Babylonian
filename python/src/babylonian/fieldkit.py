@@ -478,6 +478,7 @@ def animated_surface3d(
     indices: Any = None,
     geometry: Optional[str] = None,
     grid: Optional[Mapping[str, Any]] = None,
+    quad_grid: Optional[Mapping[str, Any]] = None,
     inner: Any = None,
     field: Any = None,
     inner_field: Any = None,
@@ -508,6 +509,9 @@ def animated_surface3d(
         ``{"rows", "cols", "wrap_cols"=True, "subdivide"=1, "cap"=False, "dome"}`` for vertices
         on a structured grid (row-major). ``subdivide`` refines it with Catmull-Rom splines
         (periodic around, clamped along); ``cap`` closes the last row with a dome.
+    quad_grid:
+        ``{"rows", "cols", "wrap_cols"=True}`` for an unrefined surface whose vertices lie on a
+        row-major grid: enables ``surface_lines3d("quads")`` (ring + longitudinal lines).
     inner:
         A second grid layer (same layout) that turns the surface into a solid wall: outer
         layer + inner layer + rim strip.
@@ -539,6 +543,8 @@ def animated_surface3d(
         obj["grid"] = g
     elif inner is not None:
         raise ValueError("inner needs a grid")
+    if quad_grid is not None:
+        obj["quad_grid"] = dict(quad_grid)
     if indices is not None:
         obj["indices"] = encode_u32(indices) if encode else _flat_ints(indices)
     if reverse_winding:

@@ -198,6 +198,8 @@ surface_lines3d <- function(edges = "grid", color = "#ffffff", alpha = 1, width_
 #' @param indices Triangle indices (0-based; matrix with one triangle per row, or vector).
 #' @param grid `list(rows, cols, wrap_cols = TRUE, subdivide = 1, cap = FALSE)` for vertices
 #'   on a row-major structured grid; `subdivide` refines with Catmull-Rom splines.
+#' @param quad_grid `list(rows, cols)` for an unrefined surface on a row-major grid; enables
+#'   `surface_lines3d("quads")`.
 #' @param inner A second grid layer: the surface becomes a solid wall.
 #' @param field,inner_field,dim,clip Per-vertex scalars, one vector or one per phase.
 #' @param material [field_material3d()] or [surface_material3d()].
@@ -210,7 +212,7 @@ surface_lines3d <- function(edges = "grid", color = "#ffffff", alpha = 1, width_
 #' @param reverse_winding Flip triangle winding.
 #' @param encode Send arrays as base64 float32 (smaller pages).
 #' @export
-animated_surface3d <- function(positions, name, indices = NULL, grid = NULL, inner = NULL,
+animated_surface3d <- function(positions, name, indices = NULL, grid = NULL, quad_grid = NULL, inner = NULL,
                                field = NULL, inner_field = NULL, dim = NULL, clip = NULL,
                                material = surface_material3d(), lines = NULL, views = NULL,
                                clock = NULL, render_order = NULL, depth_bias = NULL,
@@ -235,6 +237,7 @@ animated_surface3d <- function(positions, name, indices = NULL, grid = NULL, inn
     name = as.character(name),
     positions = fieldkit_source(positions, encode),
     grid = grid,
+    quad_grid = quad_grid,
     indices = if (!is.null(indices)) {
       if (isTRUE(encode)) encode_u32(indices) else I(as.integer(fieldkit_rowmajor(indices)))
     },

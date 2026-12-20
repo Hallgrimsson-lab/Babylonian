@@ -138,6 +138,57 @@ This is still an evolving port:
 - the fluent `Scene` API is the primary Python surface
 - R-style parity helpers remain important for cross-language coverage and testing
 
+## Animated Field Surfaces, Playback And Synced Views
+
+The shared JS runtime (R, anywidget and saved HTML all use it) has a *field kit* for
+cardiac-style scenes: surfaces that move through a cycle and carry a scalar field, one
+playback clock, several side-by-side views of one scene with one camera, camera presets
+given as direction + up, and three.js-matching colour (ACES tone mapping, sRGB output).
+
+```python
+import babylonian as bb
+
+bands = [{"to": -2, "color": "#2f6bd8"}, {"to": 2, "color": "#4b5b78"}, {"to": None, "color": "#d8312a"}]
+wall = bb.animated_surface3d(
+    geometry="epi", inner="endo", name="lv",              # per-phase vertices, shared by name
+    grid={"rows": 21, "cols": 24, "subdivide": 4, "cap": True},
+    field=z_per_vertex,                                    # one array, or one per phase
+    material=bb.field_material3d(bb.band_ramp3d(bands, soft=0.8), limits=(-8, 8), contours="band_edges"),
+    lines=[bb.surface_lines3d("grid", color="#8898b0", alpha=0.4)],
+)
+rv = bb.animated_surface3d(geometry="rv", name="rv", indices=rv_faces, render_order=5, depth_bias=2.5,
+                           material=bb.surface_material3d("#5b4bd6", alpha=0.3, normals=False))
+scene = (bb.Scene(objects=[wall, rv], scene={"axes": False})
+         .with_geometries(epi=epi_phases, endo=endo_phases, rv=rv_phases)
+         .with_playback(20, fps=12, marks=[(19, "ED"), (5, "ES")])
+         .with_views(bb.view3d("ed", label="ED", clock=19), bb.view3d("live", label="Cycle"))
+         .with_camera_presets({"septal": bb.camera_preset3d(S, -L), "apex": bb.camera_preset3d(L, A)},
+                              preset="septal", target=center, distance=2.1 * radius, fov_deg=34)
+         .with_render(tone_mapping="aces", background="#12121e", post_message=True))
+scene.save_html("heart.html")
+```
+
+Primitives: `animated_surface3d` (field or surface material, grid refinement, solid shells,
+`grid_embed3d` to carry points between two moving layers), `wide_lines3d`. Helpers:
+`field_material3d`, `surface_material3d`, `surface_lines3d` (widths in device pixels),
+`band_ramp3d`, `band_legend3d`, `view3d`, `camera_preset3d`, `encode_f32` / `encode_u32`.
+Scene: `with_playback`, `with_views`, `with_camera_presets`, `with_geometries`, `with_render`.
+R has the same functions, with `fieldkit_scene3d()` building the scene list for `babylon()`.
+
+**Driving it from a host page.** Each widget exposes an API on its element (`el.babylonian`)
+and in `window.Babylonian.get(id)` / `window.Babylonian.whenReady(id, fn)`:
+`getPhase`, `setPhase`, `play`, `pause`, `toggle`, `isPlaying`, `jumpTo(label)`, `setFps`,
+`getMarks`, `setVisible(nameOrGroup, bool)`, `toggleVisible`, `isVisible`, `listPrimitives`,
+`getPresets`, `setPreset(name, {animate})`, `setCameraPose({direction, up, target, distance})`,
+`getViews`, `getLayout`, `setLayout([viewNames])`, `setViewClock(view, "live" | phase)`,
+`updateField(name, {values, ramp, limits, contours, dim, clip})`, `snapshot`, `on/off/once`.
+Events (`ready`, `phase`, `play`, `pause`, `preset`, `visibility`, `layout`) also bubble as DOM
+`babylonian:<name>` events. With `with_render(post_message=True)` a parent page can drive an
+iframe: `frame.contentWindow.postMessage({babylonian: "setLayout", args: [["tissue"]]}, "*")`;
+events come back as `{babylonianEvent, id, detail}`. `examples/fourdeep_report_views.py`
+rebuilds the 4Deep report's Structure / Function / Tissue columns this way (`--host` writes
+a small host page).
+
 ## Current Scope
 
 - `Scene`

@@ -9,6 +9,7 @@ animated_surface3d(
   name,
   indices = NULL,
   grid = NULL,
+  quad_grid = NULL,
   inner = NULL,
   field = NULL,
   inner_field = NULL,
@@ -36,6 +37,9 @@ geometry given to [fieldkit_scene3d()], or an embedding from [grid_embed3d()].}
 
 \item{grid}{`list(rows, cols, wrap_cols = TRUE, subdivide = 1, cap = FALSE)` for vertices
 on a row-major structured grid; `subdivide` refines with Catmull-Rom splines.}
+
+\item{quad_grid}{`list(rows, cols)` for an unrefined surface on a row-major grid; enables
+`surface_lines3d("quads")`.}
 
 \item{inner}{A second grid layer: the surface becomes a solid wall.}
 

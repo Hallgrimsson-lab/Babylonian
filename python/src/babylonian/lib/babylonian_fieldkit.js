@@ -1125,12 +1125,9 @@
     var doubleSided = spec.double_sided !== false;
     material.backFaceCulling = !doubleSided;
     if (transparent) {
+      // Both faces of a double-sided ghost blend, like three.js DoubleSide. (Babylon's
+      // separateCullingPass is not honoured for ShaderMaterial: it drew front faces only.)
       material.alphaMode = BABYLON.Constants.ALPHA_COMBINE;
-      if (doubleSided && spec.separate_culling_pass !== false) {
-        // three.js draws a double-sided translucent surface back faces first, then front faces
-        material.backFaceCulling = true;
-        material.separateCullingPass = true;
-      }
     }
     var depthWrite = spec.depth_write != null ? !!spec.depth_write : !transparent || num(spec.alpha, 1) >= 0.5;
     material.disableDepthWrite = !depthWrite;
@@ -1665,8 +1662,9 @@
     if (showTransport) this.buildTransport();
     var cam = this.cameraSpec || {};
     if (cam.show_presets && this.presets && Object.keys(this.presets).length) this.buildPresetBar();
+    // lay out the views (the transport bar's height is known now) before labelling them
+    this.layoutViews();
     this.buildViewLabels();
-    if (this.transport || this.views.length) this.layoutViews();
   };
 
   FieldKit.prototype.buildViewLabels = function () {
@@ -1970,9 +1968,7 @@
 
   FieldKit.prototype.setLayout = function (names) {
     this.state.layout = (Array.isArray(names) ? names : [names]).map(String);
-    this.clearOverlays();
     this.buildOverlays();
-    this.layoutViews();
     this.host.emit("layout", { views: this.state.layout.slice() });
   };
 
