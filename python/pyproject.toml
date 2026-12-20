@@ -18,6 +18,7 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+dicom = ["pydicom>=2.3", "Pillow>=9.0"]
 trimesh = ["trimesh>=4.0"]
 notebook = ["ipython>=8.0"]
 shiny = ["shiny>=0.7.0"]
@@ -29,4 +30,4 @@ package-dir = {"" = "src"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-babylonian = ["widget.js", "lib/*.js"]
+babylonian = ["widget.js", "lib/*.js", "glsl/*.vert", "glsl/*.frag"]

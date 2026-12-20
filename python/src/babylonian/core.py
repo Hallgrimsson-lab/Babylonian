@@ -45,7 +45,10 @@ _BABYLON_LOADERS_JS: str = (_LIB_DIR / "babylonjs.loaders.min.js").read_text(enc
 _WIDGET_JS: str = (Path(__file__).with_name("widget.js")).read_text(encoding="utf-8")
 # The R HTMLWidgets babylon.js widget source — widget.js evals this via an
 # HTMLWidgets shim to provide the full rendering engine (editor, gizmos, etc.).
-_BABYLON_WIDGET_JS: str = (_LIB_DIR / "babylon_widget.js").read_text(encoding="utf-8")
+# The field kit (animated field surfaces, playback, views, camera presets) is part of the
+# shared runtime: it defines window.BabylonianFieldKit before the widget factory runs.
+_FIELDKIT_JS: str = (_LIB_DIR / "babylonian_fieldkit.js").read_text(encoding="utf-8")
+_BABYLON_WIDGET_JS: str = _FIELDKIT_JS + "\n;\n" + (_LIB_DIR / "babylon_widget.js").read_text(encoding="utf-8")
 _SNAPSHOT_CAPTURE_JS = _LIB_DIR / "snapshot_capture.js"
 
 
@@ -58,6 +61,15 @@ def _scene_iframe_limitations(scene: "Scene") -> list[str]:
         for obj in scene.objects
     ):
         limitations.append("morph target deformation")
+    if any(
+        isinstance(obj, dict)
+        and obj.get("type") == "image_stack3d"
+        and obj.get("clip_meshes")
+        for obj in scene.objects
+    ):
+        limitations.append(
+            "image-stack mesh clipping and animation-synced cine playback"
+        )
     return limitations
 
 
@@ -993,6 +1005,32 @@ class Scene:
     ) -> "Scene":
         return self.add(text3d(x, y=y, z=z, texts=texts, color=color, cex=cex))
 
+    def add_image_stack(
+        self,
+        dicom_dir: str | Path,
+        *,
+        window_center: float | None = None,
+        window_width: float | None = None,
+        name: str | None = None,
+        opacity: float = 1.0,
+        clip_meshes: bool = True,
+        contours: dict | None = None,
+        contour_colors: dict | None = None,
+    ) -> "Scene":
+        from .dicom import image_stack3d as _image_stack3d
+        return self.add(
+            _image_stack3d(
+                dicom_dir,
+                window_center=window_center,
+                window_width=window_width,
+                name=name,
+                opacity=opacity,
+                clip_meshes=clip_meshes,
+                contours=contours,
+                contour_colors=contour_colors,
+            )
+        )
+
     def add_plane(
         self,
         coefficients: Sequence[float],
@@ -1480,6 +1518,159 @@ class Scene:
         )
         return self
 
+    # -- field kit: playback, views, camera presets, render (see fieldkit.py) --
+
+    def with_playback(
+        self,
+        n_phases: int,
+        *,
+        fps: float = 12.0,
+        phase: float = 0.0,
+        autoplay: bool = False,
+        loop: bool = True,
+        marks: Optional[Sequence[Any]] = None,
+        transport: Any = True,
+    ) -> "Scene":
+        """One clock for every animated surface: ``n_phases`` frames at ``fps``.
+
+        ``marks`` are named phases (``[(5, "ES"), ...]`` or dicts with ``at`` / ``label``)
+        shown as jump buttons and ticks. ``transport`` shows the play / pause + scrub bar
+        (``False`` to hide, or ``{"position": "top"|"bottom", "overlay": bool, "theme": {...}}``).
+        """
+        n = int(n_phases)
+        if n < 1:
+            raise ValueError("n_phases must be at least 1")
+        clean_marks = []
+        for mark in marks or []:
+            if isinstance(mark, dict):
+                clean_marks.append({"at": float(mark["at"]), "label": str(mark.get("label", mark["at"]))})
+            else:
+                at, label = mark
+                clean_marks.append({"at": float(at), "label": str(label)})
+        playback: dict[str, Any] = {
+            "n_phases": n,
+            "fps": float(fps),
+            "phase": float(phase),
+            "autoplay": bool(autoplay),
+            "loop": bool(loop),
+            "marks": clean_marks,
+            "transport": transport if isinstance(transport, bool) else dict(transport),
+        }
+        self.scene["playback"] = playback
+        return self
+
+    def with_camera_presets(
+        self,
+        presets: dict[str, dict[str, Any]],
+        *,
+        preset: Optional[str] = None,
+        target: Optional[Sequence[float]] = None,
+        distance: Optional[float] = None,
+        fov_deg: Optional[float] = None,
+        near: Optional[float] = None,
+        far: Optional[float] = None,
+        tween_ms: Optional[float] = None,
+        show_presets: bool = True,
+    ) -> "Scene":
+        """Named camera poses (``camera_preset3d``) shared by all views, plus the lens.
+
+        ``preset`` is the starting pose. ``show_presets`` draws a button bar for them.
+        """
+        if preset is not None and preset not in presets:
+            raise ValueError(f"unknown preset {preset!r}")
+        camera: dict[str, Any] = dict(self.scene.get("camera") or {})
+        camera["presets"] = {str(k): dict(v) for k, v in presets.items()}
+        camera["show_presets"] = bool(show_presets)
+        optional = {
+            "preset": preset,
+            "target": [float(c) for c in target] if target is not None else None,
+            "distance": float(distance) if distance is not None else None,
+            "fov_deg": float(fov_deg) if fov_deg is not None else None,
+            "near": float(near) if near is not None else None,
+            "far": float(far) if far is not None else None,
+            "tween_ms": float(tween_ms) if tween_ms is not None else None,
+        }
+        camera.update({k: v for k, v in optional.items() if v is not None})
+        self.scene["camera"] = camera
+        return self
+
+    def with_views(
+        self,
+        *views: dict[str, Any],
+        layout: Optional[Sequence[str]] = None,
+        gap_px: Optional[float] = None,
+    ) -> "Scene":
+        """Several side-by-side views (``view3d``) of this scene with one shared camera.
+
+        ``layout`` picks which views show, in order (default: all). The JS API's
+        ``setLayout`` changes it live, e.g. one view or "compare all three".
+        """
+        names = [str(v["name"]) for v in views]
+        if len(set(names)) != len(names):
+            raise ValueError("view names must be unique")
+        if layout is not None and any(n not in names for n in layout):
+            raise ValueError("layout names a view that does not exist")
+        self.scene["views"] = [dict(v) for v in views]
+        lay: dict[str, Any] = {}
+        if layout is not None:
+            lay["views"] = [str(n) for n in layout]
+        if gap_px is not None:
+            lay["gap_px"] = float(gap_px)
+        if lay:
+            self.scene["layout"] = lay
+        return self
+
+    def with_geometries(self, **geometries: Any) -> "Scene":
+        """Named per-phase vertex sources that several primitives can share by name."""
+        from .fieldkit import _source
+
+        store = dict(self.scene.get("geometries") or {})
+        for name, value in geometries.items():
+            src = _source(value, encode=True, name=name)
+            store[name] = src if isinstance(src, (str, dict)) else {"phases": src}
+        self.scene["geometries"] = store
+        return self
+
+    def with_render(
+        self,
+        *,
+        tone_mapping: str = "aces",
+        exposure: float = 1.0,
+        device_pixel_ratio: Any = "auto",
+        max_device_pixel_ratio: float = 2.0,
+        light_rig: Optional[dict[str, Any]] = None,
+        background: Optional[str] = None,
+        theme: Optional[dict[str, Any]] = None,
+        post_message: bool = False,
+    ) -> "Scene":
+        """Colour pipeline and lights for field-kit primitives.
+
+        ``tone_mapping="aces"`` with sRGB output matches three.js / react-three-fiber
+        defaults; ``"none"`` gives the raw colours. ``light_rig`` is
+        ``{"ambient": {color, intensity}, "hemisphere": {sky, ground, intensity, direction},
+        "directional": [{position, color, intensity}, ...]}`` in three.js units.
+        ``theme`` styles the overlays (background, color, muted, accent, border, track,
+        font). ``post_message`` lets a host page drive the widget with ``postMessage``.
+        """
+        if tone_mapping not in ("aces", "none"):
+            raise ValueError("tone_mapping must be 'aces' or 'none'")
+        render: dict[str, Any] = {
+            "tone_mapping": tone_mapping,
+            "exposure": float(exposure),
+            "device_pixel_ratio": device_pixel_ratio,
+            "max_device_pixel_ratio": float(max_device_pixel_ratio),
+        }
+        if light_rig is not None:
+            render["light_rig"] = deepcopy(light_rig)
+        self.scene["render"] = render
+        if background is not None:
+            self.scene.setdefault("view", {})["bg"] = background
+        if theme is not None:
+            self.scene["theme"] = deepcopy(theme)
+        if post_message:
+            self.scene["api"] = {"post_message": True}
+        return self
+
     def show(
         self,
         *,
@@ -1896,6 +2087,7 @@ def _widget_html(scene: Scene, width: int, height: int, element_id: str) -> str:
   var min = new BABYLON.Vector3(Infinity, Infinity, Infinity);
   var max = new BABYLON.Vector3(-Infinity, -Infinity, -Infinity);
   var assetPromises = [];
+  var _imageStacks = [];
   (payload.objects || []).forEach(function(object, index) {{
     if (object.type === "light3d") {{
       hasCustomLights = true;
@@ -1951,6 +2143,88 @@ def _widget_html(scene: Scene, width: int, height: int, element_id: str) -> str:
         segMesh.alpha = segAlpha;
         segMesh.isPickable = false;
       }}
+      return;
+    }}
+    if (object.type === "image_stack3d") {{
+      // Static viewer port of the widget's image-stack renderer: textured
+      // slice planes, slice/phase sliders, contour lines.  Mesh clipping
+      // and animation-synced playback need the interactive widget.
+      var stName = object.name || ("image_stack3d_" + index);
+      var stSlices = object.slices || [];
+      var stPhases = object.num_phases || 1;
+      var stOpacity = object.opacity === undefined ? 1 : Number(object.opacity);
+      var stEntry = {{ planes: [], textures: [], contours: [], numSlices: stSlices.length, numPhases: stPhases }};
+      stSlices.forEach(function(sliceDef, si) {{
+        var ps = sliceDef.pixel_spacing || [1, 1];
+        var planeWidth = sliceDef.columns * ps[1];
+        var planeHeight = sliceDef.rows * ps[0];
+        var planeMesh = BABYLON.MeshBuilder.CreatePlane(
+          stName + "-slice-" + si, {{ width: planeWidth, height: planeHeight }}, scene
+        );
+        // ImagePositionPatient is the top-left corner; offset to the center
+        var pos = sliceDef.position, rd = sliceDef.row_direction, cd = sliceDef.col_direction;
+        planeMesh.position = new BABYLON.Vector3(
+          pos[0] + rd[0] * planeWidth * 0.5 + cd[0] * planeHeight * 0.5,
+          pos[1] + rd[1] * planeWidth * 0.5 + cd[1] * planeHeight * 0.5,
+          pos[2] + rd[2] * planeWidth * 0.5 + cd[2] * planeHeight * 0.5
+        );
+        var rowVec = new BABYLON.Vector3(rd[0], rd[1], rd[2]);
+        var colVec = new BABYLON.Vector3(cd[0], cd[1], cd[2]);
+        var normVec = BABYLON.Vector3.Cross(rowVec, colVec);
+        normVec.normalize();
+        planeMesh.rotationQuaternion = BABYLON.Quaternion.FromRotationMatrix(BABYLON.Matrix.FromValues(
+          rowVec.x, rowVec.y, rowVec.z, 0,
+          colVec.x, colVec.y, colVec.z, 0,
+          normVec.x, normVec.y, normVec.z, 0,
+          0, 0, 0, 1
+        ));
+        var stMat = new BABYLON.StandardMaterial(stName + "-mat-" + si, scene);
+        stMat.disableLighting = true;
+        stMat.backFaceCulling = false;
+        stMat.alpha = stOpacity;
+        var sliceTextures = [];
+        for (var pi = 0; pi < stPhases; pi++) {{
+          var stUri = sliceDef.images && sliceDef.images[pi];
+          sliceTextures.push(stUri ? new BABYLON.Texture(
+            stUri, scene, false, true, BABYLON.Texture.BILINEAR_SAMPLINGMODE
+          ) : null);
+        }}
+        if (sliceTextures[0]) stMat.emissiveTexture = sliceTextures[0];
+        planeMesh.material = stMat;
+        planeMesh.isVisible = (si === 0);
+        planeMesh.isPickable = false;
+        planeMesh.computeWorldMatrix(true);
+        var pbox = planeMesh.getBoundingInfo().boundingBox;
+        min = BABYLON.Vector3.Minimize(min, pbox.minimumWorld);
+        max = BABYLON.Vector3.Maximize(max, pbox.maximumWorld);
+        stEntry.planes.push(planeMesh);
+        stEntry.textures.push(sliceTextures);
+      }});
+      if (object.contours) {{
+        var cColors = object.contour_colors || {{}};
+        Object.keys(object.contours).forEach(function(cName) {{
+          var cData = object.contours[cName] || [];
+          var cCol3 = BABYLON.Color3.FromHexString(cColors[cName] || "#ffffff");
+          cData.forEach(function(phaseRow, cpi) {{
+            if (!stEntry.contours[cpi]) stEntry.contours[cpi] = [];
+            (phaseRow || []).forEach(function(cPts, csi) {{
+              if (!stEntry.contours[cpi][csi]) stEntry.contours[cpi][csi] = [];
+              if (cPts && cPts.length >= 2) {{
+                var lineMesh = BABYLON.MeshBuilder.CreateLines(
+                  stName + "-contour-" + cName + "-p" + cpi + "-s" + csi,
+                  {{ points: cPts.map(function(p) {{ return new BABYLON.Vector3(p[0], p[1], p[2]); }}) }},
+                  scene
+                );
+                lineMesh.color = cCol3;
+                lineMesh.isPickable = false;
+                lineMesh.isVisible = (cpi === 0 && csi === 0);
+                stEntry.contours[cpi][csi].push(lineMesh);
+              }}
+            }});
+          }});
+        }});
+      }}
+      _imageStacks.push(stEntry);
       return;
     }}
     if (object.type !== "mesh3d") return;
@@ -2026,6 +2300,57 @@ def _widget_html(scene: Scene, width: int, height: int, element_id: str) -> str:
     renderScaleBar();
   }});
   engine.resize();
+  if (_imageStacks.length > 0) {{
+    var _isState = {{ slice: 0, phase: 0 }};
+    var _applyImageStackState = function() {{
+      _imageStacks.forEach(function(st) {{
+        st.planes.forEach(function(pl, si) {{ pl.isVisible = (si === _isState.slice); }});
+        var texRow = st.textures[_isState.slice] || [];
+        var stTex = texRow[Math.min(_isState.phase, texRow.length - 1)];
+        if (stTex && st.planes[_isState.slice]) {{
+          st.planes[_isState.slice].material.emissiveTexture = stTex;
+        }}
+        st.contours.forEach(function(phaseRow, cpi) {{
+          (phaseRow || []).forEach(function(cell, csi) {{
+            (cell || []).forEach(function(lm) {{
+              lm.isVisible = (cpi === _isState.phase && csi === _isState.slice);
+            }});
+          }});
+        }});
+      }});
+    }};
+    var _isMaxSlices = Math.max.apply(null, _imageStacks.map(function(s) {{ return s.numSlices; }}));
+    var _isMaxPhases = Math.max.apply(null, _imageStacks.map(function(s) {{ return s.numPhases; }}));
+    var isBar = document.createElement("div");
+    isBar.style.cssText = "position:absolute;top:0;left:0;right:0;z-index:10;padding:8px 12px;background:rgba(255,255,255,0.92);border-bottom:1px solid rgba(15,23,42,0.12);font-family:Menlo,Monaco,Consolas,monospace;font-size:12px;display:flex;align-items:center;gap:8px;";
+    var _isAddSlider = function(labelText, count, getVal, setVal) {{
+      var lab = document.createElement("span");
+      lab.style.cssText = "color:#334155;flex-shrink:0;";
+      var updateLab = function() {{ lab.textContent = labelText + " " + (getVal() + 1) + "/" + count; }};
+      updateLab();
+      var sl = document.createElement("input");
+      sl.type = "range"; sl.min = "0"; sl.max = String(count - 1); sl.step = "1"; sl.value = "0";
+      sl.style.cssText = "flex:1;margin:0;";
+      sl.addEventListener("input", function() {{
+        setVal(Number(sl.value));
+        updateLab();
+        _applyImageStackState();
+      }});
+      isBar.appendChild(lab);
+      isBar.appendChild(sl);
+    }};
+    if (_isMaxSlices > 1) {{
+      _isAddSlider("Slice", _isMaxSlices,
+        function() {{ return _isState.slice; }},
+        function(v) {{ _isState.slice = v; }});
+    }}
+    if (_isMaxPhases > 1) {{
+      _isAddSlider("Phase", _isMaxPhases,
+        function() {{ return _isState.phase; }},
+        function(v) {{ _isState.phase = v; }});
+    }}
+    if (isBar.childNodes.length > 0) canvas.parentElement.appendChild(isBar);
+  }}
   var _transportState = {{ playing: false, progress: 0, lastTimestamp: null, config: null, targets: [], slider: null, playBtn: null, label: null }};
   function _applySeqProgress(p) {{
     if (!_transportState.config || !_transportState.targets.length) return;
@@ -2160,7 +2485,82 @@ def _widget_html(scene: Scene, width: int, height: int, element_id: str) -> str:
 """
 
 
+_KIT_PRIMITIVE_TYPES = {"animated_surface3d", "wide_lines3d"}
+_KIT_SCENE_KEYS = ("playback", "views", "geometries")
+
+
+def _scene_uses_fieldkit(scene: Scene) -> bool:
+    """True when the scene needs the shared JS runtime's field kit.
+
+    Mirrors ``FieldKit.sceneUsesKit`` in fieldkit.js: animated surfaces, wide
+    lines, playback, multiple views, shared geometries or camera presets.
+    """
+    options = scene.scene or {}
+    if any(options.get(key) for key in _KIT_SCENE_KEYS):
+        return True
+    camera = options.get("camera")
+    if isinstance(camera, dict) and camera.get("presets"):
+        return True
+    return any(isinstance(obj, dict) and obj.get("type") in _KIT_PRIMITIVE_TYPES for obj in scene.objects)
+
+
+def _script_safe_json(value: Any) -> str:
+    # Inline JSON must never close the surrounding <script> element.
+    return json.dumps(value, separators=(",", ":")).replace("</", "<\\/")
+
+
+def _shared_runtime_document(scene: Scene, width: int, height: int, element_id: str, *, fill: bool = False) -> str:
+    """Standalone page that runs the same widget runtime as R and anywidget.
+
+    BabylonJS, the loaders, the field kit and inst/htmlwidgets/babylon.js are
+    inlined, so the page works offline. ``fill=True`` sizes the widget to the
+    window (useful for embedding the page in a host iframe).
+    """
+    payload = _script_safe_json(scene.to_payload())
+    bg = ((scene.scene or {}).get("view") or {}).get("bg") or "#12121e"
+    if fill:
+        size_css = "position:fixed;inset:0;width:100vw;height:100vh;"
+    else:
+        size_css = f"width:{int(width)}px;max-width:100%;height:{int(height)}px;position:relative;"
+    shim = (
+        "window.HTMLWidgets=window.HTMLWidgets||{shinyMode:false,widgets:{},"
+        "widget:function(d){this.widgets[d.name]=d;},"
+        "find:function(s){return document.querySelector(s);},"
+        "findAll:function(s){return Array.from(document.querySelectorAll(s));}};"
+    )
+    boot = (
+        "(function(){"
+        f"var el=document.getElementById({json.dumps(element_id)});"
+        f"var payload={payload};"
+        "var def=window.HTMLWidgets.widgets.babylon;"
+        "function size(){return [el.clientWidth||" + str(int(width)) + ",el.clientHeight||" + str(int(height)) + "];}"
+        "var wh=size();var inst=def.factory(el,wh[0],wh[1]);"
+        "inst.renderValue(payload);"
+        "window.addEventListener('resize',function(){var s=size();if(inst.resize){inst.resize(s[0],s[1]);}});"
+        "window.__babylonianInstance=inst;"
+        "})();"
+    )
+    return (
+        "<!doctype html><html><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<title>Babylonian</title>"
+        f"<style>html,body{{margin:0;padding:0;background:{bg};overflow:hidden;}}"
+        f"#{element_id}{{{size_css}}}</style>"
+        "<script>var define=undefined,module=undefined,exports=undefined;</script>"
+        f"<script>{_BABYLON_JS}</script>"
+        f"<script>{_BABYLON_LOADERS_JS}</script>"
+        f"<script>{shim}</script>"
+        f"<script>{_BABYLON_WIDGET_JS.replace('</script', '<\\/script')}</script>"
+        "</head><body>"
+        f"<div id='{element_id}' class='babylon html-widget'></div>"
+        f"<script>{boot}</script>"
+        "</body></html>"
+    )
+
+
 def _standalone_document(scene: Scene, width: int, height: int, element_id: str) -> str:
+    if _scene_uses_fieldkit(scene):
+        return _shared_runtime_document(scene, width, height, element_id)
     # BabylonJS and its loaders are inlined from the local lib/ copies so the
     # widget works without any network access and is never blocked by CSP.
     return (
@@ -3104,53 +3504,20 @@ def morph_sequence3d(
     return mesh
 
 
-def _displacement_heatmap_vertex_shader(signed: bool = False) -> str:
-    if signed:
-        # Signed mode: normal.x carries the signed projection onto surface
-        # normal.  Negative = inward, positive = outward.
-        return "\n".join([
-            "precision highp float;",
-            "attribute vec3 position;",
-            "attribute vec3 normal;",
-            "uniform mat4 worldViewProjection;",
-            "uniform float diffMin;",
-            "uniform float diffMax;",
-            "varying float vRampT;",
-            "void main(void) {",
-            "  float signedVal = normal.x;",
-            "  float diffSpan = max(diffMax - diffMin, 0.000001);",
-            "  vRampT = clamp((signedVal - diffMin) / diffSpan, 0.0, 1.0);",
-            "  gl_Position = worldViewProjection * vec4(position, 1.0);",
-            "}",
-        ])
-    return "\n".join([
-        "precision highp float;",
-        "attribute vec3 position;",
-        "attribute vec3 normal;",
-        "uniform mat4 worldViewProjection;",
-        "uniform float diffMin;",
-        "uniform float diffMax;",
-        "varying float vRampT;",
-        "void main(void) {",
-        "  float mag = normal.x;",
-        "  float diffSpan = max(diffMax - diffMin, 0.000001);",
-        "  vRampT = clamp((mag - diffMin) / diffSpan, 0.0, 1.0);",
-        "  gl_Position = worldViewProjection * vec4(position, 1.0);",
-        "}",
-    ])
+def _read_glsl(name: str) -> str:
+    """Read a GLSL shader file from the package's glsl/ directory."""
+    from pathlib import Path
+
+    glsl_dir = Path(__file__).parent / "glsl"
+    return (glsl_dir / name).read_text()
 
 
-def _displacement_heatmap_fragment_shader() -> str:
-    return "\n".join([
-        "precision highp float;",
-        "uniform float alpha;",
-        "uniform sampler2D colorRamp;",
-        "varying float vRampT;",
-        "void main(void) {",
-        "  vec3 vColor = texture2D(colorRamp, vec2(vRampT, 0.5)).rgb;",
-        "  gl_FragColor = vec4(vColor, alpha);",
-        "}",
-    ])
+def _heatmap_vertex_shader() -> str:
+    return _read_glsl("heatmap.vert")
+
+
+def _heatmap_fragment_shader() -> str:
+    return _read_glsl("heatmap.frag")
 
 
 def _compute_vertex_normals(
@@ -3250,6 +3617,22 @@ def _map_values_to_colors(
     return result
 
 
+def _normalize_legend_orientation(orientation: str) -> str:
+    """Validate the on-canvas colour-bar orientation.
+
+    Mirrors R's match.arg(): an unknown value is an error rather than a silent
+    fallback, so a typo cannot quietly render a horizontal bar when a vertical
+    one was asked for.
+    """
+    value = str(orientation).lower()
+    if value not in ("horizontal", "vertical"):
+        raise ValueError(
+            "legend_orientation must be 'horizontal' or 'vertical', "
+            f"got {orientation!r}"
+        )
+    return value
+
+
 def mesh_dist3d(
     reference: Any,
     target: Any = None,
@@ -3261,6 +3644,8 @@ def mesh_dist3d(
     displace: bool | float = False,
     wireframe: bool = False,
     name: str | None = None,
+    legend_orientation: str = "horizontal",
+    legend_position: Any = "topright",
 ) -> dict[str, Any] | list[dict[str, Any]]:
     """Visualize per-vertex mesh differences as a heatmap.
 
@@ -3351,19 +3736,26 @@ def mesh_dist3d(
         abs_max = max(float(np.max(np.abs(signed_distances))), 1e-6)
         limits = (-abs_max, abs_max)
 
-    # Build the mesh with custom vertex attributes
+    # Encode the signed scalar in the normal channel as (val, 0, 0) per vertex
+    # so the unified heatmap shader can read it from normal.x.
     colors_list = [str(c) for c in colorramp]
+    encoded_normals: list[float] = []
+    for s in signed_distances:
+        encoded_normals.extend([float(s), 0.0, 0.0])
+
     mesh = deepcopy(ref)
     mesh["name"] = name or ref.get("name", "meshDist")
+    mesh["normals"] = encoded_normals
     mesh["material"] = shader_material3d(
         name="comparisonHeatmap",
-        vertex=_comparison_heatmap_vertex_shader(),
-        fragment=_comparison_heatmap_fragment_shader(),
-        attributes=["position", "referenceNormal", "comparisonPosition"],
+        vertex=_heatmap_vertex_shader(),
+        fragment=_heatmap_fragment_shader(),
+        attributes=["position", "normal"],
         uniforms={
             "diffMin": float(limits[0]),
             "diffMax": float(limits[1]),
             "alpha": float(alpha),
+            "useLighting": 0.0,
         },
         textures={
             "colorRamp": {
@@ -3376,16 +3768,6 @@ def mesh_dist3d(
         alpha=alpha,
         backface_culling=False,
     )
-    mesh["vertex_attributes"] = {
-        "comparisonPosition": {
-            "data": target_vertices.ravel().tolist(),
-            "size": 3,
-        },
-        "referenceNormal": {
-            "data": ref_normals.ravel().tolist(),
-            "size": 3,
-        },
-    }
     if wireframe:
         mesh["wireframe"] = True
 
@@ -3395,6 +3777,8 @@ def mesh_dist3d(
         "colorramp": colors_list,
         "diff_min": float(limits[0]),
         "diff_max": float(limits[1]),
+        "orientation": _normalize_legend_orientation(legend_orientation),
+        "position": legend_position,
     }
 
     # Displacement vectors overlay
@@ -3436,39 +3820,11 @@ def mesh_dist3d(
 
 
 def _comparison_heatmap_vertex_shader() -> str:
-    return "\n".join([
-        "precision highp float;",
-        "attribute vec3 position;",
-        "attribute vec3 referenceNormal;",
-        "attribute vec3 comparisonPosition;",
-        "uniform mat4 worldViewProjection;",
-        "uniform float diffMin;",
-        "uniform float diffMax;",
-        "varying float vRampT;",
-        "varying float vLight;",
-        "void main(void) {",
-        "  vec3 normalDir = normalize(referenceNormal);",
-        "  float diffValue = dot(comparisonPosition - position, referenceNormal);",
-        "  float diffSpan = max(diffMax - diffMin, 0.000001);",
-        "  vRampT = clamp((diffValue - diffMin) / diffSpan, 0.0, 1.0);",
-        "  vLight = 0.4 + 0.6 * abs(dot(normalDir, normalize(vec3(0.35, 0.8, 0.45))));",
-        "  gl_Position = worldViewProjection * vec4(position, 1.0);",
-        "}",
-    ])
+    return _heatmap_vertex_shader()
 
 
 def _comparison_heatmap_fragment_shader() -> str:
-    return "\n".join([
-        "precision highp float;",
-        "uniform float alpha;",
-        "uniform sampler2D colorRamp;",
-        "varying float vRampT;",
-        "varying float vLight;",
-        "void main(void) {",
-        "  vec3 vColor = texture2D(colorRamp, vec2(vRampT, 0.5)).rgb;",
-        "  gl_FragColor = vec4(vColor * vLight, alpha);",
-        "}",
-    ])
+    return _heatmap_fragment_shader()
 
 
 def _compute_projection_dirs(
@@ -3666,6 +4022,8 @@ def displacement_heatmap3d(
     wireframe: bool = False,
     displace: bool | float = False,
     signed: bool | str = False,
+    legend_orientation: str = "horizontal",
+    legend_position: Any = "topright",
 ) -> dict[str, Any] | list[dict[str, Any]]:
     """Build an animated heatmap mesh that shows per-vertex displacement.
 
@@ -3887,13 +4245,14 @@ def displacement_heatmap3d(
     colors_list = [str(c) for c in colorramp]
     seq_mesh["material"] = shader_material3d(
         name="displacementHeatmap",
-        vertex=_displacement_heatmap_vertex_shader(signed=is_signed),
-        fragment=_displacement_heatmap_fragment_shader(),
+        vertex=_heatmap_vertex_shader(),
+        fragment=_heatmap_fragment_shader(),
         attributes=["position", "normal"],
         uniforms={
             "diffMin": float(limits[0]),
             "diffMax": float(limits[1]),
             "alpha": float(alpha),
+            "useLighting": 0.0,
         },
         textures={
             "colorRamp": {
@@ -3922,6 +4281,8 @@ def displacement_heatmap3d(
         "colorramp": colors_list,
         "diff_min": float(limits[0]),
         "diff_max": float(limits[1]),
+        "orientation": _normalize_legend_orientation(legend_orientation),
+        "position": legend_position,
     }
 
     # Displacement vectors overlay
@@ -4019,13 +4380,14 @@ def displacement_heatmap3d(
         # uses primitive.material and skips legacyMaterialSpec().
         vec_shader = shader_material3d(
             name="vectorHeatmap",
-            vertex=_displacement_heatmap_vertex_shader(signed=is_signed),
-            fragment=_displacement_heatmap_fragment_shader(),
+            vertex=_heatmap_vertex_shader(),
+            fragment=_heatmap_fragment_shader(),
             attributes=["position", "normal"],
             uniforms={
                 "diffMin": float(limits[0]),
                 "diffMax": float(limits[1]),
                 "alpha": 1.0,
+                "useLighting": 0.0,
             },
             textures={
                 "colorRamp": {
